@@ -80,8 +80,10 @@ async function variantOf(master, pick, opts = {}) {
   if (!list) {
     const r = await fetchText(master, opts);
     list = r.code === 200 ? parseVariants(r.txt) : [];
-    if (list.length) VMAP.set(master, { at: Date.now(), list });
-    if (VMAP.size > 300) VMAP.clear();
+    if (list.length) {
+      if (VMAP.size >= 300) VMAP.delete(VMAP.keys().next().value);
+      VMAP.set(master, { at: Date.now(), list });
+    }
   }
   if (!list.length) return null;
   return list.find(v => v.label === pick) || list.find(v => (v.label || '').includes(pick)) || list[0];
@@ -111,16 +113,17 @@ async function yearOf(id, type, fallback) {
   if (YC.has(k)) return YC.get(k);
   try {
     const kind = (type === 'tv' || type === 'series') ? 'tv' : 'movie';
-    const u = `https://api.themoviedb.org/3/${kind}/${String(id).replace(/^tmdb|^tt/i, '')}/external_ids?api_key=${TMDB_KEY}`;
-    void u;
     /* imdb-id থাকলে TMDB find দিয়ে বছর */
     const f = `https://api.themoviedb.org/3/find/${id}?external_source=imdb_id&language=en-US&api_key=${TMDB_KEY}`;
-    const r = await fetch(f, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(6000) });
+    const r = await fetch(f, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4500) });
     const j = await r.json();
     const arr = (kind === 'tv' ? (j.tv_results || []) : (j.movie_results || []));
     const d = arr[0] ? String(arr[0].first_air_date || arr[0].release_date || '') : '';
     const y = d.slice(0, 4);
-    YC.set(k, y);
+    if (y) {
+      if (YC.size >= 500) YC.delete(YC.keys().next().value);
+      YC.set(k, y);
+    }
     return y;
   } catch (e) { return ''; }
 }
@@ -196,12 +199,16 @@ function parseVariants(txt) {
 
 /* ── মূল: স্ট্রিম তালিকা ──────────────────────────────────────────── */
 async function resolve(o) {
-  const imdb = await toImdb(o.id, o.type);
+  const meta = o && o.meta ? o.meta : null;
+  const imdb = (meta && meta.imdbId) ? meta.imdbId : await toImdb(o.id, o.type);
   if (!imdb) return { streams: [], note: 'no-imdb' };
   let pageUrl;
   if (o.type === 'tv' || o.type === 'series') pageUrl = `${HOST}/series/${imdb}/s-${pad(o.season)}/ep-${pad(o.episode)}`;
   else pageUrl = `${HOST}/watch/${imdb}`;
-  const pg = await get(pageUrl, { proxyFirst: false }); /* পেজ = ডাইরেক্ট (দ্রুত) */
+  let pg = await get(pageUrl, { ms: 4200, proxyFirst: false }); /* পেজ = ডাইরেক্ট (দ্রুত), ব্লক/টাইমআউটে পুল */
+  if (pg.code !== 200 && pg.code !== 404) {
+    pg = await get(pageUrl, { ms: 3800, proxyFirst: true });
+  }
   if (pg.code !== 200) return { streams: [], note: 'page-' + pg.code, url: pageUrl };
   const play = grabPlay(pg.txt);
   if (!play || !Array.isArray(play.streams) || !play.streams.length) return { streams: [], note: 'no-streams', url: pageUrl };
@@ -209,77 +216,105 @@ async function resolve(o) {
   const item = play.item || play.movie || {};
   /* সিরিজে card-এ দেখানো হবে: show_title + (movie হলে movie title) */
   const showTitle = item.show_title || '';
-  const title = (o.type === 'tv' || o.type === 'series') ? (showTitle || item.title || '') : (item.title || '');
-  const epTitle = item.episode_title || '';
-  const year = String(item.release_date || item.air_date || '').slice(0, 4);
-  const out = [];
+  const title = (o.type === 'tv' || o.type === 'series') ? (showTitle || item.title || (meta && meta.title) || '') : (item.title || (meta && meta.title) || '');
+  const epTitle = item.episode_title || (meta && meta.epTitle) || '';
+  const year = String(item.release_date || item.air_date || (meta && meta.year) || '').slice(0, 4);
   const seen = new Set();
   const verN = (POOL && POOL.okNodes) ? POOL.okNodes().filter(n => n.verified).length : 0;
 
+  const uniqueStreams = [];
   for (const st of play.streams) {
     const master = unseal(st.m3u8_url);
     if (!/^https?:/i.test(master)) continue;
     if (seen.has(master)) continue;
     seen.add(master);
-    const langs = (st.languages || []).map(x => x.name || x.code).filter(Boolean);
-    const quals = (st.qualities || []).map(x => x.label).filter(Boolean);
-    /* স্ট্রিম-প্লেলিস্ট = **পুল দিয়ে** (প্রক্সি-ফার্স্ট); verified নোড না থাকলে ডাইরেক্ট */
-    /* ★ কঠোর সময়-সীমা: ২.৮সে-তে প্লেলিস্ট না এলে ডাইরেক্টে (কার্ড দ্রুত দেখানোই মুখ্য) */
-    const mp = await Promise.race([
-      get(master, { ms: verN > 0 ? 6000 : 5000, proxyFirst: verN > 0 }),
-      new Promise(r => setTimeout(() => r(null), 2800)),
-    ]);
-    const mpRes = mp || await get(master, { ms: 4000, proxyFirst: false });
-    const vars = mpRes && mpRes.code === 200 ? parseVariants(mpRes.txt) : [];
-    /* ★ v3.3: অডিও-ট্র্যাকের ঘোষণা (কার্ডে Vidy-র মতো `⊞ Play4u ⌗ Audio` দেখানোর জন্য) */
-    const auds = [];
-    if (mpRes && mpRes.code === 200) {
-      const are = /#EXT-X-MEDIA:TYPE=AUDIO[^\n]*?NAME="([^"]+)"[^\n]*?LANGUAGE="([^"]+)"[^\n]*?(?:DEFAULT=(YES|NO))/gi;
-      let am;
-      while ((am = are.exec(mpRes.txt))) auds.push({ name: am[1], lang: am[2], def: am[3] === 'YES' });
+    uniqueStreams.push({ st, master });
+  }
+
+  const fetchMasterQuick = async (master) => {
+    const isOk = (r) => r && r.code === 200 && /#EXTM3U/i.test(String(r.txt || '').slice(0, 200));
+    if (verN <= 0) {
+      const r = await get(master, { ms: 2600, proxyFirst: false });
+      return isOk(r) ? r : null;
     }
-    const audDef = (auds.find(a => a.def) || auds[0] || {}).name || '';
-    /* ★ v3.5: **সব অডিও-ট্র্যাক declare** — কার্ডে "Hindi" দেখাচ্ছিল অথচ ৮টি ট্র্যাক আছে।
-       ভাষারূপে ট্র্যাক-নামগুলোর সংক্ষিপ্ত-তালিকা (৫.১ বাদ), ৩+ হলে `Multi`। */
-    const names = auds.map(a => String(a.name || '').replace(/\s*\(.*\)$/, '').trim()).filter(Boolean);
-    const uniq = names.filter((x, i, a) => a.indexOf(x) === i);
-    const audN = uniq.length > 2 ? 'Multi' : (uniq.length ? uniq.join('/') : (audDef || 'Original Audio'));
-    const subs = [];
-    if (mpRes && mpRes.code === 200) {
-      const re = /#EXT-X-MEDIA:TYPE=SUBTITLES[^\n]*?NAME="([^"]+)"[^\n]*?LANGUAGE="([^"]+)"[^\n]*?URI="([^"]+)"/gi;
-      let mm;
-      while ((mm = re.exec(mpRes.txt))) subs.push({ lang: mm[2], name: mm[1], uri: new URL(mm[3], master).toString() });
-    }
-    const LANG = langs.length > 1 ? 'Multi' : (langs[0] || 'Original');
-    if (!vars.length) {
-      out.push({ server: 'Play4u', label: LANG, lang: LANG, url: master, kind: 'hls', quality: quals.slice(-1)[0] || '', subs, variants: [] });
-      continue;
-    }
-    /* ★★ v3.3: **প্রতি ভ্যারিয়েন্ট = একটি কার্ড** (Vidy-র মতো — প্লেয়ারে কোয়ালিটি-মেনু আসে না,
-       তাই কার্ডেই কোয়ালিটি declare করা হয়)। কিন্তু url = **মাস্টার**, আর রিলে মাস্টার থেকে
-       শুধু ওই একটি ভ্যারিয়েন্ট রাখে (#EXT-X-MEDIA/AUDIO/SUBTITLES অটুট) ⇒ অডিও কখনো ভাঙে না,
-       অটো-কোয়ালিটি-স্যুইচও হয় না। টোকেনে `p` = ভ্যারিয়েন্ট-আইডি; `q` = লেবেল। */
-    for (const v of vars) {
-      const q = qLabel(v.height, v.width) || (quals.slice(-1)[0] || 'Auto');
-      out.push({
+    const pProxy = get(master, { ms: 2800, proxyFirst: true }).then((r) => (isOk(r) ? r : null));
+    const pDirect = new Promise((resolveDirect) => {
+      const t = setTimeout(async () => {
+        const r = await get(master, { ms: 2400, proxyFirst: false });
+        resolveDirect(isOk(r) ? r : null);
+      }, 450);
+      if (t.unref) t.unref();
+    });
+    const first = await Promise.race([
+      pProxy.then((v) => v || Promise.reject(0)),
+      pDirect.then((v) => v || Promise.reject(0)),
+    ]).catch(async () => {
+      const [a, b] = await Promise.all([pProxy, pDirect]);
+      return a || b || null;
+    });
+    return first;
+  };
+
+  const [resolvedCards, yr] = await Promise.all([
+    Promise.all(uniqueStreams.map(async ({ st, master }) => {
+      const langs = (st.languages || []).map(x => x.name || x.code).filter(Boolean);
+      const quals = (st.qualities || []).map(x => x.label).filter(Boolean);
+      const mpRes = await fetchMasterQuick(master);
+      const vars = mpRes ? parseVariants(mpRes.txt) : [];
+      const attrOf = (ln, key) => ((ln.match(new RegExp(key + '="([^"]*)"', 'i')) || [])[1] || '');
+      const auds = [];
+      const subs = [];
+      if (mpRes && mpRes.code === 200) {
+        for (const rawLn of mpRes.txt.split('\n')) {
+          const ln = rawLn.trim();
+          if (!/^#EXT-X-MEDIA:/i.test(ln)) continue;
+          if (/TYPE=AUDIO/i.test(ln)) {
+            const name = attrOf(ln, 'NAME');
+            const lang = attrOf(ln, 'LANGUAGE');
+            const def = /DEFAULT=YES/i.test(ln);
+            if (name) auds.push({ name, lang, def });
+          } else if (/TYPE=SUBTITLES/i.test(ln)) {
+            const name = attrOf(ln, 'NAME');
+            const lang = attrOf(ln, 'LANGUAGE');
+            const uri = attrOf(ln, 'URI');
+            if (uri) {
+              try { subs.push({ lang, name, uri: new URL(uri, master).toString() }); } catch (e) {}
+            }
+          }
+        }
+      }
+      const audDef = (auds.find(a => a.def) || auds[0] || {}).name || '';
+      const names = auds.map(a => String(a.name || '').replace(/\s*\(.*\)$/, '').trim()).filter(Boolean);
+      const uniq = names.filter((x, i, a) => a.indexOf(x) === i);
+      const audN = uniq.length > 2 ? 'Multi' : (uniq.length ? uniq.join('/') : (audDef || 'Original Audio'));
+      if (!vars.length) {
+        return { server: 'Play4u', label: audN, lang: audN, audio: audN, audioList: uniq, url: master, kind: 'hls', quality: quals.slice(-1)[0] || '', subs, variants: [] };
+      }
+      const qRank = (v) => {
+        const q = Number(qLabel(v.height, v.width)) || 0;
+        return q * 100000000 + (Number(v.bw) || 0);
+      };
+      const topVar = vars.slice().sort((a, b) => qRank(b) - qRank(a))[0];
+      const maxQ = qLabel(topVar.height, topVar.width) || (quals.slice(-1)[0] || 'Auto');
+      return {
         server: 'Play4u',
         label: audN, lang: audN, audio: audN,
         audioList: uniq,
         url: master,
-        pick: v.label || q + 'p',
-        ql: q,
+        pick: '',
+        ql: maxQ,
         kind: 'hls',
-        quality: q,
-        codec: vLabel(v) || 'H.264',
-        tag: vLabel(v) || '',
+        quality: maxQ,
+        codec: '',
+        tag: '',
         subs,
         audioTracks: auds.map(a => a.name),
         variants: vars.map(x => ({ q: qLabel(x.height, x.width), codec: vLabel(x), uri: x.uri })),
-      });
-    }
-  }
-  const yr = await yearOf(imdb, o.type, year);
-  return { streams: out, title, year: yr || year, epTitle, url: pageUrl, via: pg.via };
+      };
+    })),
+    yearOf(imdb, o.type, year),
+  ]);
+  return { streams: resolvedCards.filter(Boolean), title, year: yr || year, epTitle, url: pageUrl, via: pg.via };
 }
 
 module.exports = { resolve, unseal, seal, parseVariants, grabPlay, get, fetchText, variantOf, qLabel, vLabel, HOST, REF, UA, SEAL };
