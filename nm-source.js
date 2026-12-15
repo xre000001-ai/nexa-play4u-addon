@@ -6,14 +6,14 @@
  */
 'use strict';
 
-const BASE = (process.env.NM_BASE || 'https://net79.cc').replace(/\/+$/, '');
+const BASE = (process.env.NM_BASE || 'https://net78.cc').replace(/\/+$/, '');
 const REF = 'https://h5.aoneroom.com/';
 const UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36';
 const TMDB_KEY = process.env.TMDB_KEY || '439c478a771f35c05022f9feabcca01c';
 const POOL = (() => { try { return require('./p4u-pool'); } catch (e) { return null; } })();
 
 let LIVE_BASE = BASE;
-let LIVE_BASE_AT = 0;
+let LIVE_BASE_AT = Date.now();
 let LIVE_BASE_FLIGHT = null;
 
 async function resolveLiveBase(force = false) {
@@ -383,7 +383,7 @@ async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
   if (hit && Date.now() - hit.at < hitTtl) return hit.res;
 
   const t0 = Date.now();
-  const hardDeadline = deadlineMs || (t0 + 7500);
+  const hardDeadline = deadlineMs || (t0 + 8400);
   const [info, liveBase] = await Promise.all([
     (meta && meta.tmdbId)
       ? Promise.resolve({ tmdbId: String(meta.tmdbId), title: cleanTitle(meta.title || ''), year: String(meta.year || '') })
@@ -398,23 +398,23 @@ async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
   const baseEmbedUrl = `${liveBase}/api/embed-tmdb/${info.tmdbId}?type=${mt}${qSuffix}`;
   const variantsUrl = `${liveBase}/api/variants-tmdb/${mt}/${info.tmdbId}${vQuery}`;
 
-  const embTmo = Math.max(1800, Math.min(4800, hardDeadline - Date.now() - 500));
+  const embTmo = Math.max(1800, Math.min(4200, hardDeadline - Date.now() - 400));
   const [watchR, varR] = await Promise.allSettled([
-    fetchText(watchUrl, Math.min(2400, embTmo), 1),
-    fetchJson(variantsUrl, Math.min(2400, embTmo), 1),
+    fetchText(watchUrl, Math.min(2200, embTmo), 1),
+    fetchJson(variantsUrl, Math.min(2200, embTmo), 1),
   ]);
 
   let et = watchR.status === 'fulfilled' ? extractEmbedToken(watchR.value) : '';
   let embedUrl = baseEmbedUrl + (et ? `&et=${encodeURIComponent(et)}` : '');
-  const remForEmb = Math.max(1500, Math.min(4200, hardDeadline - Date.now() - 350));
+  const remForEmb = Math.max(1500, Math.min(3600, hardDeadline - Date.now() - 350));
   let emb = await fetchJson(embedUrl, remForEmb, 1).catch(() => null);
-  if (emb && emb.needToken && !et && hardDeadline - Date.now() > 1800) {
-    const html2 = await fetchText(watchUrl, Math.min(1800, hardDeadline - Date.now() - 900), 1).catch(() => '');
-    et = extractEmbedToken(html2);
-    if (et) {
-      embedUrl = baseEmbedUrl + `&et=${encodeURIComponent(et)}`;
-      emb = await fetchJson(embedUrl, Math.max(1200, hardDeadline - Date.now() - 250), 1).catch(() => null);
+  if ((!emb || emb.needToken) && hardDeadline - Date.now() > 1800) {
+    if (emb && emb.needToken && !et) {
+      const html2 = await fetchText(watchUrl, Math.min(1800, hardDeadline - Date.now() - 900), 1).catch(() => '');
+      et = extractEmbedToken(html2);
+      if (et) embedUrl = baseEmbedUrl + `&et=${encodeURIComponent(et)}`;
     }
+    emb = await fetchJson(embedUrl, Math.max(1200, hardDeadline - Date.now() - 250), 1).catch(() => null);
   }
   const vars = varR.status === 'fulfilled' ? varR.value : null;
   if (!emb || !emb.ok || emb.noSource) {
@@ -425,6 +425,18 @@ async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
       ms: Date.now() - t0,
       note: (emb && emb.needToken) ? 'need-token' : ((emb && emb.noSource) ? 'no-source' : 'embed-fail'),
     };
+  }
+
+  // If primary embed returned only hakunaymatata (often 429 on cloud egress), try one quick proxy fetch
+  // to obtain macdn.aoneroom.com mirrors if time permits.
+  const hasAoneroom = Array.isArray(emb.streams) && emb.streams.some(s => s && /aoneroom\.com/i.test(String(s.url || '')));
+  if (!hasAoneroom && POOL && POOL.okNodes && POOL.okNodes().length && hardDeadline - Date.now() > 2600) {
+    try {
+      const pxEmb = await fetchViaPool(embedUrl, Math.min(1600, hardDeadline - Date.now() - 1200), true);
+      if (pxEmb && pxEmb.ok && Array.isArray(pxEmb.streams) && pxEmb.streams.some(s => s && /aoneroom\.com/i.test(String(s.url || '')))) {
+        emb = pxEmb;
+      }
+    } catch (_) {}
   }
 
   const origLabel = cleanTitle((meta && meta.originalLanguage) || info.originalLanguage || '') || 'Original';
@@ -438,13 +450,13 @@ async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
   let dubMisses = (!vars && !emb.noSource) ? 1 : 0;
   if (dubs.length) {
     const leftForDubs = hardDeadline - Date.now() - 250;
-    if (leftForDubs >= 600) {
-      const dubBudget = Math.min(2600, leftForDubs);
+    if (leftForDubs >= 500) {
+      const dubBudget = Math.min(2000, leftForDubs);
       let dubDone = 0;
-      const dubJobs = dubs.map(({ variant, label }) => {
+      const dubJobs = dubs.slice(0, 12).map(({ variant, label }) => {
         const dp = variant.detailPath ? `&dubdp=${encodeURIComponent(variant.detailPath)}` : '';
         const u = `${embedUrl}&dub=${encodeURIComponent(variant.dubSubjectId)}${dp}`;
-        return fetchJson(u, Math.max(600, dubBudget - 100), 1)
+        return fetchJson(u, Math.max(550, dubBudget - 100), 1)
           .then(d => {
             dubDone++;
             collectFromEmbed(d, label, audioList, subtitles, byKey);
@@ -462,6 +474,9 @@ async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
   }
 
   const streams = [...byKey.values()].sort((a, b) => {
+    const ao = /aoneroom\.com/i.test(a.url) ? 0 : 1;
+    const bo = /aoneroom\.com/i.test(b.url) ? 0 : 1;
+    if (ao !== bo) return ao - bo;
     const qd = (Number(b.quality) || 0) - (Number(a.quality) || 0);
     if (qd) return qd;
     if (a.audio === origLabel && b.audio !== origLabel) return -1;

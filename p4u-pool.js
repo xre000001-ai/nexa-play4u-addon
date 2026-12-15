@@ -747,22 +747,26 @@ function start() {
   const rt = setInterval(reloadTick, 12000);
   if (rt.unref) rt.unref();
 
-  // Lean in-process fallback only when daemon hasn't populated verified nodes yet
+  // Lean in-process fallback when daemon hasn't populated FRESH verified nodes yet
+  const freshVerifiedCount = () => {
+    const cut = Date.now() - 1800000;
+    return okNodes().filter((n) => n.verified && (n.ts || 0) > cut).length;
+  };
   const tick = async () => {
     try {
       reloadFromDiskIfNewer();
-      if (okNodes().filter((n) => n.verified).length < 15) {
+      if (freshVerifiedCount() < 15) {
         await scan({ daemon: false });
       }
     } catch (e) {
       console.error('[p4u-pool] scan-err ' + (e && e.message));
     }
-    const behind = okNodes().filter((n) => n.verified).length < 15;
+    const behind = freshVerifiedCount() < 15;
     const wait = behind ? 20000 : CYCLE_MS;
     const t = setTimeout(tick, wait);
     if (t.unref) t.unref();
   };
-  const initT = setTimeout(tick, 4000);
+  const initT = setTimeout(tick, 2500);
   if (initT.unref) initT.unref();
   console.log('[p4u-pool] started — nodes=' + nodes.size + ' goal=' + GOAL + ' workers=' + WORKERS);
 }
@@ -770,6 +774,7 @@ function start() {
 function stats() {
   reloadFromDiskIfNewer();
   const ok = okNodes();
+  const latestAt = Math.max(cycleAt || 0, lastDiskMtime || 0);
   return {
     enabled: ENABLED,
     nodes: nodes.size,
@@ -782,7 +787,7 @@ function stats() {
     viaProxy: STATS.viaProxy,
     direct: STATS.direct,
     fails: STATS.fails,
-    lastCycle: cycleAt ? Math.round((Date.now() - cycleAt) / 1000) + 's ago' : 'daemon',
+    lastCycle: latestAt ? Math.round((Date.now() - latestAt) / 1000) + 's ago' : 'daemon',
   };
 }
 

@@ -906,7 +906,7 @@ function withLimit(p, ms, fallback) {
   ]);
 }
 async function streamsFor(type, id, s, e, tmoMs = 0) {
-  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 8200;
+  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 10200;
   const key = type + ':' + id + ':' + (s || 0) + ':' + (e || 0) + ':' + effectiveTmo;
   const hit = CACHE.get(key);
   const hitTtl = hit && hit.res && hit.res.streams && hit.res.streams.length
@@ -923,12 +923,12 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
     const deadline = t0 + effectiveTmo;
     const reqType = type === 'series' ? 'tv' : 'movie';
     const metaRawId = reqType === 'tv' ? `${id}:${s || 1}:${e || 1}` : id;
-    const metaBudget = Math.min(2200, Math.max(1200, effectiveTmo - 3500));
+    const metaBudget = Math.min(2000, Math.max(1100, effectiveTmo - 4500));
     const meta = TMDB
       ? await withLimit(TMDB.resolveMeta(type, metaRawId), metaBudget, () => null)
       : null;
-    const srcLimit = Math.max(2400, deadline - Date.now() - 220);
-    const arg = { id, type: reqType, season: s, episode: e, meta, deadlineMs: Date.now() + srcLimit - 120 };
+    const srcLimit = Math.max(3000, deadline - Date.now() - 200);
+    const arg = { id, type: reqType, season: s, episode: e, meta, deadlineMs: Date.now() + srcLimit - 100 };
     const [p4uRes, nmRes, vnRes, apRes, raRes, akRes] = await Promise.all([
       withLimit(ATL.resolve(arg), srcLimit, er => ({ streams: [], note: 'p4u:' + ((er && er.message) || er) })),
       NM
@@ -1335,7 +1335,9 @@ if (require.main === module) {
       const r = await ATL.resolve({ id: 'tt0770828', type: 'movie' });
       if (r && r.streams && r.streams[0] && POOL && POOL.setCanary) { POOL.setCanary(r.streams[0].url); console.log('[p4u] ক্যানারি প্রস্তুত'); }
     } catch (e) { }
-  }, 2000);
+    try { if (NM && NM.resolve) await NM.resolve({ id: 'tt1375666', type: 'movie', deadlineMs: Date.now() + 5000 }); } catch (e) {}
+    try { if (VN && VN.resolve) await VN.resolve({ id: 'tt1375666', type: 'movie', deadlineMs: Date.now() + 5000 }); } catch (e) {}
+  }, 1500);
   process.on('uncaughtException', e => console.error('[uncaught] ' + ((e && e.stack) || e)));
   process.on('unhandledRejection', e => console.error('[unhandled] ' + ((e && e.message) || e)));
 }

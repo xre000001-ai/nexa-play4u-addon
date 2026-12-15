@@ -592,7 +592,7 @@ async function fetchAnimePayload(server, anilistId, ep, lang) {
   return raw;
 }
 
-async function resolve({ id, type, season, episode, meta } = {}) {
+async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
   const isTv = type === 'tv' || type === 'series';
   const mt = isTv ? 'tv' : 'movie';
   const se = isTv ? Math.max(1, Number(season) || 1) : 0;
@@ -624,7 +624,7 @@ async function resolve({ id, type, season, episode, meta } = {}) {
   let rrIdx = Math.floor(Math.random() * VIDRIFT_WORKERS.length);
   let totalCandidates = 0;
   let finishedProbes = 0;
-  const totalBudget = 5100;
+  const totalBudget = deadlineMs ? Math.max(3600, Math.min(7200, deadlineMs - Date.now() - 120)) : 6400;
 
   const imdbId = (meta && meta.imdbId) || (/^tt\d+/i.test(String(id || '')) ? String(id).toLowerCase() : '');
   const shouldProbeAnime = meta ? (meta.isAnimation === true) : Boolean(imdbId);
