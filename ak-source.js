@@ -833,7 +833,7 @@ async function resolveLanguageServers(servers, deadlineMs) {
   return results;
 }
 
-async function resolve({ id, type, season, episode, meta } = {}) {
+async function resolve({ id, type, season, episode, meta, deadlineMs: argDeadline } = {}) {
   const isTv = type === 'tv' || type === 'series';
   const mt = isTv ? 'tv' : 'movie';
   const se = isTv ? Math.max(1, Number(season) || 1) : 0;
@@ -846,7 +846,7 @@ async function resolve({ id, type, season, episode, meta } = {}) {
   }
 
   const t0 = Date.now();
-  const deadlineMs = t0 + 6000;
+  const deadlineMs = argDeadline || (t0 + 9600);
   const details = await resolveTmdbDetails(id, mt, se, ep, meta);
   if (!details || !details.titles.length) {
     return { streams: [], title: (details && details.name) || '', year: '', ms: Date.now() - t0, note: 'no-tmdb' };

@@ -905,8 +905,25 @@ function withLimit(p, ms, fallback) {
     new Promise(r => setTimeout(() => r(fallback(new Error('deadline'))), ms)),
   ]);
 }
+async function resolveWithRetry(mod, arg, deadline, tag) {
+  const runOnce = () => {
+    const rem = Math.max(1500, deadline - Date.now() - 100);
+    return withLimit(
+      mod.resolve(Object.assign({}, arg, { deadlineMs: Date.now() + rem })),
+      rem,
+      (er) => ({ streams: [], note: tag + ':' + ((er && er.message) || er), _err: true })
+    );
+  };
+  let res = await runOnce();
+  const hasErr = res && (res._err || (/err|timeout|http_5|failed|empty/i.test(String(res.note || '')) && (!res.streams || !res.streams.length)));
+  if (hasErr && deadline - Date.now() >= 2500) {
+    res = await runOnce();
+  }
+  return res;
+}
+
 async function streamsFor(type, id, s, e, tmoMs = 0) {
-  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 10200;
+  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 10400;
   const key = type + ':' + id + ':' + (s || 0) + ':' + (e || 0) + ':' + effectiveTmo;
   const hit = CACHE.get(key);
   const hitTtl = hit && hit.res && hit.res.streams && hit.res.streams.length
@@ -927,24 +944,25 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
     const meta = TMDB
       ? await withLimit(TMDB.resolveMeta(type, metaRawId), metaBudget, () => null)
       : null;
-    const srcLimit = Math.max(3000, deadline - Date.now() - 200);
-    const arg = { id, type: reqType, season: s, episode: e, meta, deadlineMs: Date.now() + srcLimit - 100 };
+    const srcLimit = Math.max(3000, deadline - Date.now() - 180);
+    const srcDeadline = Date.now() + srcLimit;
+    const arg = { id, type: reqType, season: s, episode: e, meta, deadlineMs: srcDeadline - 80 };
     const [p4uRes, nmRes, vnRes, apRes, raRes, akRes] = await Promise.all([
-      withLimit(ATL.resolve(arg), srcLimit, er => ({ streams: [], note: 'p4u:' + ((er && er.message) || er) })),
+      resolveWithRetry(ATL, arg, srcDeadline, 'p4u'),
       NM
-        ? withLimit(NM.resolve(arg), srcLimit, er => ({ streams: [], note: 'nm:' + ((er && er.message) || er), _partial: true }))
+        ? resolveWithRetry(NM, arg, srcDeadline, 'nm')
         : Promise.resolve({ streams: [], note: 'nm-off' }),
       VN
-        ? withLimit(VN.resolve(arg), srcLimit, er => ({ streams: [], note: 'vn:' + ((er && er.message) || er), _partial: true }))
+        ? resolveWithRetry(VN, arg, srcDeadline, 'vn')
         : Promise.resolve({ streams: [], note: 'vn-off' }),
       AP
-        ? withLimit(AP.resolve(arg), srcLimit, er => ({ streams: [], note: 'ap:' + ((er && er.message) || er) }))
+        ? resolveWithRetry(AP, arg, srcDeadline, 'ap')
         : Promise.resolve({ streams: [], note: 'ap-off' }),
       RA
-        ? withLimit(RA.resolve(arg), srcLimit, er => ({ streams: [], note: 'ra:' + ((er && er.message) || er) }))
+        ? resolveWithRetry(RA, arg, srcDeadline, 'ra')
         : Promise.resolve({ streams: [], note: 'ra-off' }),
       AK
-        ? withLimit(AK.resolve(arg), srcLimit, er => ({ streams: [], note: 'ak:' + ((er && er.message) || er) }))
+        ? resolveWithRetry(AK, arg, srcDeadline, 'ak')
         : Promise.resolve({ streams: [], note: 'ak-off' }),
     ]);
     const p4uStreams = (p4uRes && Array.isArray(p4uRes.streams) ? p4uRes.streams : []).map(x => Object.assign({ _source: 'p4u' }, x));

@@ -383,7 +383,7 @@ async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
   if (hit && Date.now() - hit.at < hitTtl) return hit.res;
 
   const t0 = Date.now();
-  const hardDeadline = deadlineMs || (t0 + 8400);
+  const hardDeadline = deadlineMs || (t0 + 9800);
   const [info, liveBase] = await Promise.all([
     (meta && meta.tmdbId)
       ? Promise.resolve({ tmdbId: String(meta.tmdbId), title: cleanTitle(meta.title || ''), year: String(meta.year || '') })

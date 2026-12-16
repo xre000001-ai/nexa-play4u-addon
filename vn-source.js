@@ -624,7 +624,7 @@ async function resolve({ id, type, season, episode, meta, deadlineMs } = {}) {
   let rrIdx = Math.floor(Math.random() * VIDRIFT_WORKERS.length);
   let totalCandidates = 0;
   let finishedProbes = 0;
-  const totalBudget = deadlineMs ? Math.max(3600, Math.min(7200, deadlineMs - Date.now() - 120)) : 6400;
+  const totalBudget = deadlineMs ? Math.max(4000, Math.min(9600, deadlineMs - Date.now() - 120)) : 9200;
 
   const imdbId = (meta && meta.imdbId) || (/^tt\d+/i.test(String(id || '')) ? String(id).toLowerCase() : '');
   const shouldProbeAnime = meta ? (meta.isAnimation === true) : Boolean(imdbId);
