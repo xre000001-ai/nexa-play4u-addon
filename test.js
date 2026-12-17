@@ -169,23 +169,47 @@ async function main() {
     assert.strictEqual(c.behaviorHints.proxyHeaders.request.Referer, 'https://play2.echovideo.ru/');
   });
 
-  await check('nm-source non-blacklisted REF & tmdb originalLanguage', async () => {
-    const NM = require('./nm-source');
-    assert.notStrictEqual(NM.REF, 'https://videodownloader.site/');
-    assert.strictEqual(NM.REF, 'https://h5.aoneroom.com/');
+  await check('pikashow-source XOR decode, psCard & tmdb originalLanguage', async () => {
+    const PS = require('./pikashow-source');
     const VN = require('./vn-source');
     assert.strictEqual(VN.normLang('Original', 'English'), 'English');
     assert.strictEqual(VN.normLang('Original', ''), 'Original');
-    const c = ADDON.toCard({
-      _source: 'nm',
-      url: 'https://cdn.example/video.mp4',
+
+    // XOR encode/decode symmetry
+    const sampleUrl = 'https://malenkihuj.site/getm3u8/M9LK1570';
+    const k = [12425, 12327];
+    let enc = '';
+    for (let i = 0; i < sampleUrl.length; i++) enc += String.fromCharCode(sampleUrl.charCodeAt(i) ^ k[i % 2]);
+    assert.strictEqual(PS.xorDecode(enc), sampleUrl);
+
+    const hlsCard = ADDON.toCard({
+      _source: 'ps',
+      type: 'hls',
+      needsProxy: true,
+      url: sampleUrl,
       quality: '1080',
       audio: 'English',
       audioList: ['English', 'Hindi'],
-      size: '1.50 GB',
+      server: 'Server2',
+      headers: { Referer: 'https://malenkihuj.site/' },
     }, { title: 'The Dark Knight', year: '2008' }, 'https://example.com', '', '');
-    assert.strictEqual(c._lang, 'English');
-    assert.strictEqual(c.behaviorHints.proxyHeaders.request.Referer, 'https://h5.aoneroom.com/');
+    assert.strictEqual(hlsCard._addon, 'PikaShow');
+    assert.strictEqual(hlsCard._lang, 'English');
+    assert.ok(hlsCard.url.startsWith('https://example.com/t/'));
+    assert.ok(hlsCard.url.includes('/master.m3u8'));
+
+    const mp4Card = ADDON.toCard({
+      _source: 'ps',
+      type: 'mp4',
+      url: 'https://cdn.example/video.mp4',
+      quality: '720',
+      audio: 'Hindi',
+      audioList: ['Hindi'],
+      server: 'Direct',
+    }, { title: '3 Idiots', year: '2009' }, 'https://example.com', '', '');
+    assert.strictEqual(mp4Card._addon, 'PikaShow');
+    assert.strictEqual(mp4Card.behaviorHints.proxyHeaders.request.Referer, 'https://pikashow.app/');
+
     const m = await TMDB.resolveMeta('movie', 'tt0468569');
     assert.strictEqual(m.originalLanguage, 'English');
   });
