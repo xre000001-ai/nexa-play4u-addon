@@ -25,7 +25,7 @@ const crypto = require('crypto');
 const { Readable } = require('stream');
 const ATL = require('./p4u-source');
 const TMDB = (() => { try { return require('./tmdb'); } catch (e) { console.error('[tmdb] ' + e.message); return null; } })();
-const PS = (() => { try { return require('./pikashow-source'); } catch (e) { console.error('[ps] ' + e.message); return null; } })();
+const VR = (() => { try { return require('./vidrift-source'); } catch (e) { console.error('[vr] ' + e.message); return null; } })();
 const VN = (() => { try { return require('./vn-source'); } catch (e) { console.error('[vn] ' + e.message); return null; } })();
 const AP = (() => { try { return require('./ap-source'); } catch (e) { console.error('[ap] ' + e.message); return null; } })();
 const RA = (() => { try { return require('./ra-source'); } catch (e) { console.error('[ra] ' + e.message); return null; } })();
@@ -128,27 +128,28 @@ function card(s, meta, origin, epLabel, epTitle) {
   };
 }
 
-function psCard(s, meta, origin, epLabel, epTitle) {
+function vrCard(s, meta, origin, epLabel, epTitle) {
+  if (VR && VR.isExcludedServer(s && s.server)) return null;
   const q = String(s.quality || '').replace(/[^0-9]/g, '') || 'Auto';
   const yTx = meta.year ? ' | ' + meta.year + ' |' : '';
   const lang = String(s.audio || (meta && meta.originalLanguage) || 'Original').trim() || 'Original';
   const srv = String(s.server || '').trim();
   const epLine = epLabel ? ('\n \u23e3 ' + epLabel + (epTitle ? ' \u2022 ' + epTitle : '')) : '';
   const detail = [lang, s.size].filter(Boolean).join(' \u00b7 ') + (srv ? (' \u2022 ' + srv) : '');
-  const txt = '\u29c9 ' + (meta.title || 'PikaShow') + yTx + epLine + '\n \u2318 PikaShow \u2317 ' + detail;
-  const psUa = PS ? PS.UA : ATL.UA;
-  const psRef = PS ? PS.REF : 'https://pikashow.app/';
-  const psHdr = Object.assign({ 'User-Agent': psUa, Referer: psRef }, s.headers || {});
+  const txt = '\u29c9 ' + (meta.title || 'VidRift') + yTx + epLine + '\n \u2318 VidRift \u2317 ' + detail;
+  const vrUa = VR ? VR.UA : ATL.UA;
+  const vrRef = VR ? VR.REF : 'https://vidrift.net/';
+  const vrHdr = Object.assign({ 'User-Agent': vrUa, Referer: vrRef }, s.headers || {});
   const rawUrl = String(s.url);
   const useRelay = !!(origin && s.needsProxy && s.type === 'hls');
   const playUrl = useRelay
-    ? (origin + '/t/' + encTok({ u: rawUrl, r: psHdr.Referer || psRef, a: psHdr['User-Agent'] || psUa }) + '/master.m3u8?cb=' + Date.now().toString(36))
+    ? (origin + '/t/' + encTok({ u: rawUrl, r: vrHdr.Referer || vrRef, a: vrHdr['User-Agent'] || vrUa }) + '/master.m3u8?cb=' + Date.now().toString(36))
     : rawUrl;
   const out = {
     name: '\u25a5 ' + q + ' \u25a5',
     title: txt,
     description: txt,
-    _addon: 'PikaShow',
+    _addon: 'VidRift',
     _srv: srv,
     _lang: lang,
     _alist: Array.isArray(s.audioList) ? s.audioList : [lang],
@@ -157,15 +158,16 @@ function psCard(s, meta, origin, epLabel, epTitle) {
     behaviorHints: {
       notWebReady: !useRelay,
       isBingeable: true,
-      filename: s.type === 'mp4' ? 'stream.mp4' : (s.type === 'mkv' ? 'stream.mkv' : 'pikashow.m3u8'),
+      filename: s.type === 'mp4' ? 'stream.mp4' : (s.type === 'mkv' ? 'stream.mkv' : 'vidrift.m3u8'),
     },
-    bingeGroup: 'ps|' + q + '|' + lang.toLowerCase(),
+    bingeGroup: 'vr|' + q + '|' + lang.toLowerCase() + '|' + srv.toLowerCase(),
   };
   if (!useRelay) {
-    out.headers = psHdr;
-    out.behaviorHints.proxyHeaders = { request: psHdr };
+    out.headers = vrHdr;
+    out.behaviorHints.proxyHeaders = { request: vrHdr };
   }
-  if (Array.isArray(s.subtitles) && s.subtitles.length) out.subtitles = s.subtitles;
+  const wrappedSubs = wrapProxySubtitles(s.subtitles, origin);
+  if (wrappedSubs.length) out.subtitles = wrappedSubs;
   return out;
 }
 
@@ -349,7 +351,7 @@ function akCard(s, meta, origin, epLabel, epTitle) {
 }
 
 function toCard(x, meta, origin, epLabel, epTitle) {
-  if (x._source === 'ps') return psCard(x, meta, origin, epLabel, epTitle);
+  if (x._source === 'vr') return vrCard(x, meta, origin, epLabel, epTitle);
   if (x._source === 'vn') return vnCard(x, meta, origin, epLabel, epTitle);
   if (x._source === 'ap') return apCard(x, meta, origin, epLabel, epTitle);
   if (x._source === 'ra') return raCard(x, meta, origin, epLabel, epTitle);
@@ -955,11 +957,11 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
     const srcLimit = Math.max(3000, deadline - Date.now() - 180);
     const srcDeadline = Date.now() + srcLimit;
     const arg = { id, type: reqType, season: s, episode: e, meta, deadlineMs: srcDeadline - 80 };
-    const [p4uRes, psRes, vnRes, apRes, raRes, akRes] = await Promise.all([
+    const [p4uRes, vrRes, vnRes, apRes, raRes, akRes] = await Promise.all([
       resolveWithRetry(ATL, arg, srcDeadline, 'p4u'),
-      PS
-        ? resolveWithRetry(PS, arg, srcDeadline, 'ps')
-        : Promise.resolve({ streams: [], note: 'ps-off' }),
+      VR
+        ? resolveWithRetry(VR, arg, srcDeadline, 'vr')
+        : Promise.resolve({ streams: [], note: 'vr-off' }),
       VN
         ? resolveWithRetry(VN, arg, srcDeadline, 'vn')
         : Promise.resolve({ streams: [], note: 'vn-off' }),
@@ -974,7 +976,9 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
         : Promise.resolve({ streams: [], note: 'ak-off' }),
     ]);
     const p4uStreams = (p4uRes && Array.isArray(p4uRes.streams) ? p4uRes.streams : []).map(x => Object.assign({ _source: 'p4u' }, x));
-    const psStreams = (psRes && Array.isArray(psRes.streams) ? psRes.streams : []).map(x => Object.assign({ _source: 'ps' }, x));
+    const vrStreams = (vrRes && Array.isArray(vrRes.streams) ? vrRes.streams : [])
+      .filter(x => !(VR && VR.isExcludedServer(x && x.server)))
+      .map(x => Object.assign({ _source: 'vr' }, x));
     const vnStreams = (vnRes && Array.isArray(vnRes.streams) ? vnRes.streams : []).map(x => Object.assign({ _source: 'vn' }, x));
     const apStreams = (apRes && Array.isArray(apRes.streams) ? apRes.streams : []).map(x => Object.assign({ _source: 'ap' }, x));
     const raStreams = (raRes && Array.isArray(raRes.streams) ? raRes.streams : []).map(x => Object.assign({ _source: 'ra' }, x));
@@ -988,13 +992,13 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
       }
     }
     const r = {
-      streams: [...p4uStreams, ...psStreams, ...vnStreams, ...apStreams, ...raStreams, ...akStreams],
-      title: (meta && meta.title) || (p4uRes && p4uRes.title) || (psRes && psRes.title) || (vnRes && vnRes.title) || (apRes && apRes.title) || (raRes && raRes.title) || (akRes && akRes.title) || '',
-      year: String((meta && meta.year) || (p4uRes && p4uRes.year) || (psRes && psRes.year) || (vnRes && vnRes.year) || (apRes && apRes.year) || (raRes && raRes.year) || (akRes && akRes.year) || ''),
+      streams: [...p4uStreams, ...vrStreams, ...vnStreams, ...apStreams, ...raStreams, ...akStreams],
+      title: (meta && meta.title) || (p4uRes && p4uRes.title) || (vrRes && vrRes.title) || (vnRes && vnRes.title) || (apRes && apRes.title) || (raRes && raRes.title) || (akRes && akRes.title) || '',
+      year: String((meta && meta.year) || (p4uRes && p4uRes.year) || (vrRes && vrRes.year) || (vnRes && vnRes.year) || (apRes && apRes.year) || (raRes && raRes.year) || (akRes && akRes.year) || ''),
       originalLanguage: (meta && meta.originalLanguage) || '',
       epTitle,
-      via: 'p4u=' + p4uStreams.length + ',ps=' + psStreams.length + ',vn=' + vnStreams.length + ',ap=' + apStreams.length + ',ra=' + raStreams.length + ',ak=' + akStreams.length,
-      note: [p4uRes && p4uRes.note, psRes && psRes.note, vnRes && vnRes.note, apRes && apRes.note, raRes && raRes.note, akRes && akRes.note].filter(Boolean).join(';'),
+      via: 'p4u=' + p4uStreams.length + ',vr=' + vrStreams.length + ',vn=' + vnStreams.length + ',ap=' + apStreams.length + ',ra=' + raStreams.length + ',ak=' + akStreams.length,
+      note: [p4uRes && p4uRes.note, vrRes && vrRes.note, vnRes && vnRes.note, apRes && apRes.note, raRes && raRes.note, akRes && akRes.note].filter(Boolean).join(';'),
       _partial: !!(vnRes && vnRes._partial),
       ms: Date.now() - t0,
     };
@@ -1227,7 +1231,7 @@ async function serveRaDownload(req, res, tok) {
 }
 
 /* ── সার্ভার ────────────────────────────────────────────────────────── */
-const ALL_SOURCES = ['play4u.org', 'pikashow (manoda.co)', 'vidnest.fun', 'ani.pm', 'reanime.cz', 'anikoto.cz'];
+const ALL_SOURCES = ['play4u.org', 'vidrift.net', 'vidnest.fun', 'ani.pm', 'reanime.cz', 'anikoto.cz'];
 const SRC_BANNER = ALL_SOURCES.join(' + ');
 const srv = http.createServer(async (req, res) => {
   try {
@@ -1301,7 +1305,7 @@ const srv = http.createServer(async (req, res) => {
     if (p === '/_whoami') return json(res, 200, { origin: originOf(req), headers: req.headers, publicDefault: DEFAULT_PUBLIC });
     if (p === '/manifest.json') return json(res, 200, {
       id: 'community.play4u.streams', version: VERSION, name: ADDON_NAME,
-      description: 'play4u.org + PikaShow (manoda.co) + VidNest (vidnest.fun) + Ani.Pm (ani.pm) + Re:ANIME (reanime.cz) + Anikoto (anikoto.cz) — মাস্টার HLS স্ট্রিম ও নিজস্ব প্রক্সি-পুল + রিলে',
+      description: 'play4u.org + VidRift (vidrift.net) + VidNest (vidnest.fun) + Ani.Pm (ani.pm) + Re:ANIME (reanime.cz) + Anikoto (anikoto.cz) — মাস্টার HLS স্ট্রিম ও নিজস্ব প্রক্সি-পুল + রিলে',
       resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb'],
       catalogs: [], behaviorHints: { configurable: false },
     });
@@ -1321,7 +1325,7 @@ const srv = http.createServer(async (req, res) => {
         const r = await streamsFor(type, id, type === 'series' ? (s || 1) : 0, type === 'series' ? (e || 1) : 0, tmoMs);
         const epLabel = type === 'series' ? ('S' + (s || 1) + 'E' + (e || 1)) : '';
         const meta = { title: r.title || '', year: r.year || '', originalLanguage: r.originalLanguage || '' };
-        const cards = (r.streams || []).map(x => toCard(x, meta, origin, epLabel, r.epTitle || ''));
+        const cards = (r.streams || []).map(x => toCard(x, meta, origin, epLabel, r.epTitle || '')).filter(Boolean);
         if (cards.length) { DIAG.ok++; DIAG.cards += cards.length; } else DIAG.zero++;
         console.log('[p4u] ' + type + ' ' + id + epLabel + ' → ' + cards.length + ' cards ' + (r.ms || 0) + 'ms via=' + (r.via || '-') + (r.note ? ' note=' + r.note : ''));
         return json(res, 200, { streams: cards });
@@ -1338,7 +1342,7 @@ const srv = http.createServer(async (req, res) => {
       const epLabel = type === 'series' ? ('S' + (s || 1) + 'E' + (e || 1)) : '';
       const meta = { title: r.title || '', year: r.year || '', originalLanguage: r.originalLanguage || '' };
       return json(res, 200, {
-        streams: (r.streams || []).map(x => toCard(x, meta, origin, epLabel, r.epTitle || '')),
+        streams: (r.streams || []).map(x => toCard(x, meta, origin, epLabel, r.epTitle || '')).filter(Boolean),
       });
     }
     return json(res, 200, { ok: 1, status: '200 OK', source: SRC_BANNER, version: VERSION, hint: '/manifest.json , /stream/movie/<imdb|tmdb>.json' });
@@ -1354,18 +1358,16 @@ const srv = http.createServer(async (req, res) => {
 
 if (require.main === module) {
   srv.listen(PORT, '0.0.0.0', () => console.log('play4u addon v' + VERSION + ' on ' + PORT + ' (probe=' + (POOL ? POOL.PROBE_HOST : '-') + ')'));
-  try { if (POOL) POOL.start();
-  if (PS && PS.warmCatalog) setTimeout(() => PS.warmCatalog(), 400).unref?.(); } catch (e) { console.error('[pool] start-err ' + (e && e.message)); }
+  try { if (POOL) POOL.start(); } catch (e) { console.error('[pool] start-err ' + (e && e.message)); }
   /* ★ বুটেই ক্যানারি — রিস্টার্টের পর প্রথম সেকেন্ড থেকেই নোড যাচাই শুরু হয় */
   setTimeout(async () => {
     try {
       const r = await ATL.resolve({ id: 'tt0770828', type: 'movie' });
       if (r && r.streams && r.streams[0] && POOL && POOL.setCanary) { POOL.setCanary(r.streams[0].url); console.log('[p4u] ক্যানারি প্রস্তুত'); }
     } catch (e) { }
-    try { if (NM && NM.resolve) await NM.resolve({ id: 'tt1375666', type: 'movie', deadlineMs: Date.now() + 5000 }); } catch (e) {}
     try { if (VN && VN.resolve) await VN.resolve({ id: 'tt1375666', type: 'movie', deadlineMs: Date.now() + 5000 }); } catch (e) {}
   }, 1500);
   process.on('uncaughtException', e => console.error('[uncaught] ' + ((e && e.stack) || e)));
   process.on('unhandledRejection', e => console.error('[unhandled] ' + ((e && e.message) || e)));
 }
-module.exports = { srv, streamsFor, toCard, psCard, akCard, ALL_SOURCES };
+module.exports = { srv, streamsFor, toCard, vrCard, akCard, ALL_SOURCES };
