@@ -169,70 +169,14 @@ async function main() {
     assert.strictEqual(c.behaviorHints.proxyHeaders.request.Referer, 'https://play2.echovideo.ru/');
   });
 
-  await check('vidrift-source servers, strict lyra exclusion, vrCard & tmdb originalLanguage', async () => {
-    const VR = require('./vidrift-source');
+  await check('vidrift & pikashow completely removed and tmdb originalLanguage', async () => {
     const VN = require('./vn-source');
     assert.strictEqual(VN.normLang('Original', 'English'), 'English');
     assert.strictEqual(VN.normLang('Original', ''), 'Original');
 
-    // Strictly exclude lyra everywhere
-    assert.strictEqual(VR.isExcludedServer('lyra'), true);
-    assert.strictEqual(VR.isExcludedServer('Lyra'), true);
-    assert.ok(!VR.MAIN_SERVERS.includes('lyra'));
-    assert.ok(!VR.ANIME_SERVERS.includes('lyra'));
-    for (const s of ['bigbang', 'atlas', 'orion', 'vela', 'titan', 'evion', 'vexon', 'selfhost']) {
-      assert.ok(VR.MAIN_SERVERS.includes(s), `missing ${s}`);
-    }
-    assert.ok(VR.ANIME_SERVERS.includes('anime'));
-    assert.ok(VR.ANIME_SERVERS.includes('animedub'));
-
-    // Baked embedMeta extraction includes BigBang + BigBang 2 + Orion
-    const baked = VR.buildBakedStreamsFromMeta({
-      bigbangUrl: 'https://cdn.example/bb1.m3u8',
-      bigbangFallback: 'https://cdn.example/bb2.m3u8',
-      evionUrl: 'https://cdn.example/ev.m3u8',
-      orionStreams: [{ name: 'Orion · Hindi', url: 'https://cdn.example/or.m3u8', type: 'hls' }],
-    }, { originalLanguage: 'English' });
-    assert.strictEqual(baked.length, 4);
-    assert.strictEqual(baked[0].server, 'BigBang');
-    assert.strictEqual(baked[1].server, 'BigBang 2');
-    assert.strictEqual(baked[3].audio, 'Hindi');
-
-    // vrCard builds relay HLS card and rejects lyra
-    assert.strictEqual(ADDON.toCard({ _source: 'vr', server: 'lyra', url: 'https://cdn.example/x.m3u8' }, { title: 'Test' }, 'https://example.com', '', ''), null);
-
-    const hlsCard = ADDON.toCard({
-      _source: 'vr',
-      type: 'hls',
-      needsProxy: true,
-      url: 'https://cdn.example/master.m3u8',
-      quality: '1080',
-      audio: 'English',
-      audioList: ['English', 'Hindi'],
-      server: 'BigBang',
-      headers: { Referer: 'https://embed.vidrift.net/' },
-    }, { title: 'The Dark Knight', year: '2008' }, 'https://example.com', '', '');
-    assert.strictEqual(hlsCard._addon, 'VidRift');
-    assert.strictEqual(hlsCard._srv, 'BigBang');
-    assert.ok(hlsCard.url.startsWith('https://example.com/t/'));
-    assert.ok(hlsCard.url.includes('/master.m3u8'));
-
-    const mkvCard = ADDON.toCard({
-      _source: 'vr',
-      type: 'mkv',
-      url: 'https://cdn.example/movie.mkv',
-      quality: '2160',
-      audio: 'Dual Audio',
-      audioList: ['English', 'Hindi'],
-      server: 'BigBang 2',
-    }, { title: 'Inception', year: '2010' }, 'https://example.com', '', '');
-    assert.strictEqual(mkvCard._addon, 'VidRift');
-    assert.strictEqual(mkvCard.behaviorHints.proxyHeaders.request.Referer, 'https://vidrift.net/');
-
-    // Ensure PikaShow is completely gone
     assert.ok(!fs.existsSync(path.join(__dirname, 'pikashow-source.js')));
-    assert.ok(!ADDON.ALL_SOURCES.some(s => /pikashow/i.test(s)));
-    assert.ok(ADDON.ALL_SOURCES.includes('vidrift.net'));
+    assert.ok(!fs.existsSync(path.join(__dirname, 'vidrift-source.js')));
+    assert.ok(!ADDON.ALL_SOURCES.some(s => /pikashow|vidrift/i.test(s)));
 
     const m = await TMDB.resolveMeta('movie', 'tt0468569');
     assert.strictEqual(m.originalLanguage, 'English');
