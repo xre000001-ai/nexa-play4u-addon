@@ -14,12 +14,86 @@
  *   সিরিজ: /series/<imdb>                  → সিজন-চিপ /series/<imdb>/s-05/ep-01
  *          /series/<imdb>/s-05/ep-10       → ওই এপিসোডের __PA_PLAY__
  */
+const vm = require('node:vm');
+const webCrypto = require('node:crypto').webcrypto;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
 const HOST = 'https://play4u.org';
 const REF = HOST + '/';
 const SEAL = 'pa4u-stream-seal-v1';
 const TMDB_KEY = process.env.TMDB_KEY || '1865f43a0549ca50d341dd9ab8b29f49';
 const POOL = (() => { try { return require('./p4u-pool'); } catch (e) { return null; } })();
+
+async function unlockPlayFromHtml(html, pageUrl = HOST + '/watch') {
+  const sHtml = String(html || '');
+  const scripts = [];
+  const re = /<script[^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(sHtml)) !== null) {
+    if (m[1] && m[1].trim()) scripts.push(m[1]);
+  }
+  const playSc = scripts.find(s => s.includes('__PA_PLAY__'));
+  const unlockSc = scripts.find(s => s !== playSc && (s.includes('DisableDevtool') || (s.length > 20000 && (s.includes('__PA_') || s.includes('window')))));
+  if (!playSc) return null;
+  let u;
+  try { u = new URL(pageUrl); } catch { u = new URL(HOST + '/watch'); }
+  const timers = [];
+  const win = {
+    location: { href: u.href, origin: u.origin, hostname: u.hostname, protocol: u.protocol, pathname: u.pathname, search: u.search || '' },
+    navigator: { userAgent: UA, platform: 'Win32' },
+    document: {
+      location: null,
+      referrer: REF,
+      cookie: '',
+      readyState: 'complete',
+      body: { classList: { contains: () => false }, innerHTML: '' },
+      createElement: () => ({ style: {}, setAttribute() {}, appendChild() {} }),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout: (fn, ms, ...args) => {
+      const t = setTimeout(() => { try { if (typeof fn === 'function') fn(...args); } catch {} }, Math.min(200, Number(ms) || 0));
+      timers.push(t);
+      return t;
+    },
+    setInterval: () => 0,
+    clearTimeout,
+    clearInterval() {},
+    atob: s => Buffer.from(String(s || ''), 'base64').toString('latin1'),
+    btoa: s => Buffer.from(String(s || ''), 'latin1').toString('base64'),
+    crypto: webCrypto,
+    TextEncoder, TextDecoder, URL, URLSearchParams, Uint8Array, ArrayBuffer, DataView,
+    JSON, Math, Object, Array, String, Number, Boolean, RegExp, Date, Error, TypeError, RangeError,
+    parseInt, parseFloat, isNaN, isFinite, decodeURIComponent, encodeURIComponent, Promise,
+  };
+  win.window = win; win.self = win; win.top = win; win.globalThis = win; win.document.location = win.location;
+  try {
+    const ctx = vm.createContext(win);
+    vm.runInContext(playSc, ctx, { timeout: 900 });
+    if (unlockSc) {
+      vm.runInContext(unlockSc, ctx, { timeout: 1200 });
+      for (let i = 0; i < 6; i++) {
+        const st = ctx.window.__PA_PLAY__ && ctx.window.__PA_PLAY__.streams;
+        if (Array.isArray(st) && st.some(x => x && x.m3u8_url)) break;
+        await new Promise(r => setTimeout(r, 40));
+      }
+      if (typeof ctx.window.__PA_UNLOCK__ === 'function') {
+        const cur = ctx.window.__PA_PLAY__ && ctx.window.__PA_PLAY__.streams;
+        if (!Array.isArray(cur) || !cur.some(x => x && x.m3u8_url)) {
+          try { await Promise.resolve(ctx.window.__PA_UNLOCK__(ctx.window.__PA_PLAY__)); } catch {}
+        }
+      }
+    }
+    return ctx.window.__PA_PLAY__ || null;
+  } catch {
+    return null;
+  } finally {
+    for (const t of timers) clearTimeout(t);
+  }
+}
 
 /* ── সিল (XOR + base64url) ─────────────────────────────────────────── */
 function unseal(s) {
@@ -210,7 +284,11 @@ async function resolve(o) {
     pg = await get(pageUrl, { ms: 3800, proxyFirst: true });
   }
   if (pg.code !== 200) return { streams: [], note: 'page-' + pg.code, url: pageUrl };
-  const play = grabPlay(pg.txt);
+  let play = grabPlay(pg.txt);
+  if (play && Array.isArray(play.streams) && play.streams.some(s => !s.m3u8_url)) {
+    const unlocked = await unlockPlayFromHtml(pg.txt, pageUrl);
+    if (unlocked && Array.isArray(unlocked.streams) && unlocked.streams.some(s => s && s.m3u8_url)) play = unlocked;
+  }
   if (!play || !Array.isArray(play.streams) || !play.streams.length) return { streams: [], note: 'no-streams', url: pageUrl };
 
   const item = play.item || play.movie || {};
