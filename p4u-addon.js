@@ -888,7 +888,7 @@ async function resolveWithRetry(mod, arg, deadline, tag) {
 }
 
 async function streamsFor(type, id, s, e, tmoMs = 0) {
-  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 10400;
+  const effectiveTmo = Math.min(9600, tmoMs >= 2000 ? tmoMs : 9500);
   const key = type + ':' + id + ':' + (s || 0) + ':' + (e || 0) + ':' + effectiveTmo;
   const hit = CACHE.get(key);
   const hitTtl = hit && hit.res && hit.res.streams && hit.res.streams.length
