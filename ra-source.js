@@ -618,23 +618,48 @@ async function resolveEmbedHls(embedUrl, serverName) {
     if (!rawData) return [];
 
     const { subtitles, ...payload } = parseJsObjectLiteral(rawData);
-    const tokenResult = await callEncDec('/dec-flixcloud?type=token', { data: payload }, 2400);
+    const tokenResult = await callEncDec('/dec-flixcloud?type=token', { data: payload }, 3600);
     if (!tokenResult || !tokenResult.token) return [];
 
-    const streamResponse = await reqJson(`${FLIX_BASE}/api/m3u8/${tokenResult.token}`, { Referer: `${BASE_URL}/` }, 2400);
+    const streamResponse = await reqJson(`${FLIX_BASE}/api/m3u8/${tokenResult.token}`, { Referer: `${BASE_URL}/` }, 2600);
     if (!streamResponse) return [];
 
     const streamResult = await callEncDec('/dec-flixcloud?type=stream', {
       data: { context: tokenResult.context, stream_response: streamResponse },
-    }, 2400);
+    }, 3600);
     if (!streamResult || !streamResult.stream || !streamResult.context) return [];
 
     const manifestUrl =
       `${ENC_DEC_API}/parse-flixcloud?url=${encodeURIComponent(streamResult.stream)}` +
       `&w_payload=${encodeURIComponent(streamResult.context.w_payload)}`;
 
-    const manifest = await reqText(manifestUrl, { Referer: `${FLIX_BASE}/` }, 2600);
+    const manifest = await reqText(manifestUrl, { Referer: `${FLIX_BASE}/` }, 2800);
     if (!manifest || !manifest.includes('#EXTM3U')) return [];
+
+    // Guard against dead fernbucket.cc / lostdreamland.cc 404 HLS segments
+    const firstChild = manifest.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
+    if (firstChild) {
+      const childAbs = toAbsUrl(firstChild, manifestUrl);
+      if (childAbs) {
+        const childTxt = await reqText(childAbs, { Referer: `${FLIX_BASE}/` }, 2200).catch(() => null);
+        const firstSeg = childTxt && childTxt.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
+        if (firstSeg) {
+          const segAbs = toAbsUrl(firstSeg, childAbs);
+          if (segAbs) {
+            try {
+              const sr = await fetch(segAbs, {
+                method: 'GET',
+                headers: Object.assign({ Range: 'bytes=0-1' }, FLIX_HEADERS),
+                redirect: 'follow',
+                signal: AbortSignal.timeout(2200),
+              });
+              if (sr.body && sr.body.cancel) sr.body.cancel().catch(() => {});
+              if (sr.status === 404 || sr.status === 410 || sr.status >= 500) return [];
+            } catch {}
+          }
+        }
+      }
+    }
 
     const meta = parseMasterMetadata(manifest);
     const subs = toSubtitleTracks(Array.isArray(subtitles) ? subtitles : []);

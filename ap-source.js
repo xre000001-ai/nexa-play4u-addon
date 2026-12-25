@@ -834,11 +834,14 @@ async function resolve({ id, type, season, episode, meta } = {}) {
 
   const jobs = languages.map((lang) => fetchSettlarLanguage(seriesId, primarySource, resolvedEp, lang, null).catch(() => ({ streams: [], backupUrl: '' })));
   if (anilistId) {
-    jobs.push(
-      fetchBetaStreams(anilistId, resolvedEp, languages.includes('sub'), languages.includes('dub'))
-        .then((streams) => ({ streams, backupUrl: '' }))
-        .catch(() => ({ streams: [], backupUrl: '' }))
-    );
+    // Beta server (flashpod.top 502 / beta.cno.to 403) is disabled by default unless AP_BETA=1
+    if (process.env.AP_BETA === '1') {
+      jobs.push(
+        fetchBetaStreams(anilistId, resolvedEp, languages.includes('sub'), languages.includes('dub'))
+          .then((streams) => ({ streams, backupUrl: '' }))
+          .catch(() => ({ streams: [], backupUrl: '' }))
+      );
+    }
     // Probe MegaPlay directly in parallel for sub/dub
     for (const lang of languages) {
       jobs.push(

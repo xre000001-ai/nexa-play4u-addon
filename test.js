@@ -184,6 +184,20 @@ async function main() {
 
   await check('p4u-addon ALL_SOURCES and HTTP manifest/_health', async () => {
     assert.ok(ADDON.ALL_SOURCES.includes('anikoto.cz'));
+    assert.ok(ADDON.ALL_SOURCES.includes('cinejoy.pk'));
+    const cjCfg = require('./cj-runtime/cinejoy.cjs').cleanConfig({});
+    assert.ok(!cjCfg.servers.includes('Polaris'), 'CineJoy Polaris must be excluded by default');
+    const akProxyCard = ADDON.toCard({
+      _source: 'ak',
+      url: 'https://ncdn.imgnex.top/anime/abc/master.m3u8',
+      quality: '1080',
+      audio: 'Japanese',
+      audioList: ['Japanese'],
+      server: 'Vidstream-1',
+      headers: { 'User-Agent': AK.USER_AGENT, Referer: 'https://megaplay.buzz/', Origin: 'https://megaplay.buzz' },
+    }, { title: 'Solo Leveling', year: '2024' }, 'https://example.com', 'S1E1', '');
+    assert.match(akProxyCard.url, /^https:\/\/example\.com\/t\/[^/]+\/master\.m3u8$/);
+    assert.strictEqual(akProxyCard.behaviorHints.notWebReady, false);
     await new Promise((resolve, reject) => {
       ADDON.srv.listen(0, '127.0.0.1', async () => {
         try {

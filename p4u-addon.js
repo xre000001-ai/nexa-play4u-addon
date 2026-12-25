@@ -30,6 +30,26 @@ const AP = (() => { try { return require('./ap-source'); } catch (e) { console.e
 const RA = (() => { try { return require('./ra-source'); } catch (e) { console.error('[ra] ' + e.message); return null; } })();
 const AK = (() => { try { return require('./ak-source'); } catch (e) { console.error('[ak] ' + e.message); return null; } })();
 const POOL = (() => { try { return require('./p4u-pool'); } catch (e) { console.error('[pool] ' + e.message); return null; } })();
+const CJ_TMDB_KEY = process.env.TMDB_KEY || process.env.TMDB_API_KEY || '439c478a771f35c05022f9feabcca01c';
+const CINEJOY = (() => {
+  try {
+    return require('./cj-runtime/cinejoy.cjs').create({
+      candidateSource: () => (POOL ? POOL.okNodes().map(n => n.px) : []),
+      getMetadataJSON: async (p) => {
+        const sep = p.includes('?') ? '&' : '?';
+        const r = await fetch(`https://api.themoviedb.org/3${p}${sep}api_key=${CJ_TMDB_KEY}`, {
+          headers: { Accept: 'application/json', 'User-Agent': ATL.UA },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!r.ok) throw new Error('tmdb-' + r.status);
+        return r.json();
+      },
+    });
+  } catch (e) {
+    console.error('[cj] ' + e.message);
+    return null;
+  }
+})();
 const VERSION = (() => { try { return require('./package.json').version || '3.0.0'; } catch (e) { return '3.0.0'; } })();
 const PORT = Number(process.env.PORT || 7000);
 const DEFAULT_PUBLIC = process.env.PUBLIC_URL || 'https://293c2a7d7dd6-nexa.baby-beamup.club';
@@ -205,8 +225,12 @@ function apCard(s, meta, origin, epLabel, epTitle) {
     ? Object.assign({}, s.headers)
     : { 'User-Agent': AP ? AP.USER_AGENT : ATL.UA, Referer: 'https://embed.settlar.io/' };
   let playUrl = String(s.url);
+  let proxiedMaster = false;
   if (srv === 'Beta' || /:\/\/beta\.cno\.to\//i.test(playUrl)) {
     playUrl = origin + '/ap/m/' + encTok({ u: playUrl, r: hdr.Referer || 'https://beta.cno.to/' }) + '.m3u8';
+  } else if (/(?:ncdn\.imgnex\.top|fetch\d*\.nexabloom\.top)\//i.test(playUrl)) {
+    playUrl = origin + '/t/' + encTok({ u: playUrl, r: hdr.Referer || 'https://megaplay.buzz/', a: hdr['User-Agent'] || ATL.UA }) + '/master.m3u8';
+    proxiedMaster = true;
   }
   const out = {
     name: '\u25a5 ' + q + ' \u25a5',
@@ -220,9 +244,9 @@ function apCard(s, meta, origin, epLabel, epTitle) {
     url: playUrl,
     headers: hdr,
     behaviorHints: {
-      notWebReady: true,
+      notWebReady: !proxiedMaster,
       isBingeable: true,
-      proxyHeaders: { request: hdr },
+      ...(proxiedMaster ? { filename: 'anipm.m3u8' } : { proxyHeaders: { request: hdr } }),
     },
     bingeGroup: 'ap|' + q + '|' + lang.toLowerCase() + '|' + srv.toLowerCase(),
   };
@@ -283,6 +307,12 @@ function akCard(s, meta, origin, epLabel, epTitle) {
   const hdr = (s.headers && typeof s.headers === 'object')
     ? Object.assign({}, s.headers)
     : { 'User-Agent': AK ? AK.USER_AGENT : ATL.UA, Referer: 'https://megaplay.buzz/', Origin: 'https://megaplay.buzz' };
+  let playUrl = String(s.url);
+  let proxiedMaster = false;
+  if (/(?:ncdn\.imgnex\.top|fetch\d*\.nexabloom\.top)\//i.test(playUrl)) {
+    playUrl = origin + '/t/' + encTok({ u: playUrl, r: hdr.Referer || 'https://megaplay.buzz/', a: hdr['User-Agent'] || ATL.UA }) + '/master.m3u8';
+    proxiedMaster = true;
+  }
   const out = {
     name: '\u25a5 ' + q + ' \u25a5',
     title: txt,
@@ -292,12 +322,12 @@ function akCard(s, meta, origin, epLabel, epTitle) {
     _lang: lang,
     _alist: Array.isArray(s.audioList) ? s.audioList : [lang],
     _q: q,
-    url: String(s.url),
+    url: playUrl,
     headers: hdr,
     behaviorHints: {
-      notWebReady: true,
+      notWebReady: !proxiedMaster,
       isBingeable: true,
-      proxyHeaders: { request: hdr },
+      ...(proxiedMaster ? { filename: 'anikoto.m3u8' } : { proxyHeaders: { request: hdr } }),
     },
     bingeGroup: 'ak|' + q + '|' + lang.toLowerCase() + '|' + srv.toLowerCase(),
   };
@@ -307,6 +337,7 @@ function akCard(s, meta, origin, epLabel, epTitle) {
 }
 
 function toCard(x, meta, origin, epLabel, epTitle) {
+  if (x._source === 'cj') return x;
   if (x._source === 'vn') return vnCard(x, meta, origin, epLabel, epTitle);
   if (x._source === 'ap') return apCard(x, meta, origin, epLabel, epTitle);
   if (x._source === 'ra') return raCard(x, meta, origin, epLabel, epTitle);
@@ -887,9 +918,10 @@ async function resolveWithRetry(mod, arg, deadline, tag) {
   return res;
 }
 
-async function streamsFor(type, id, s, e, tmoMs = 0) {
+async function streamsFor(type, id, s, e, tmoMs = 0, reqOrigin = DEFAULT_PUBLIC) {
   const effectiveTmo = Math.min(9600, tmoMs >= 2000 ? tmoMs : 9500);
-  const key = type + ':' + id + ':' + (s || 0) + ':' + (e || 0) + ':' + effectiveTmo;
+  const cjOrigin = String(reqOrigin || DEFAULT_PUBLIC).replace(/\/+$/, '');
+  const key = type + ':' + id + ':' + (s || 0) + ':' + (e || 0) + ':' + effectiveTmo + ':' + cjOrigin;
   const hit = CACHE.get(key);
   const hitTtl = hit && hit.res && hit.res.streams && hit.res.streams.length
     ? (hit.res._partial ? TTL_PARTIAL : TTL_OK)
@@ -906,13 +938,27 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
     const reqType = type === 'series' ? 'tv' : 'movie';
     const metaRawId = reqType === 'tv' ? `${id}:${s || 1}:${e || 1}` : id;
     const metaBudget = Math.min(2000, Math.max(1100, effectiveTmo - 4500));
+    const cjP = (CINEJOY && CINEJOY.started)
+      ? withLimit(
+          CINEJOY.streams({
+            type: reqType,
+            id,
+            season: s,
+            episode: e,
+            origin: cjOrigin,
+            config: { cjsrv: process.env.CJ_POLARIS === '1' ? [] : ['Polaris'] },
+          }),
+          Math.max(3000, deadline - Date.now() - 180),
+          () => []
+        )
+      : Promise.resolve([]);
     const meta = TMDB
       ? await withLimit(TMDB.resolveMeta(type, metaRawId), metaBudget, () => null)
       : null;
     const srcLimit = Math.max(3000, deadline - Date.now() - 180);
     const srcDeadline = Date.now() + srcLimit;
     const arg = { id, type: reqType, season: s, episode: e, meta, deadlineMs: srcDeadline - 80 };
-    const [p4uRes, vnRes, apRes, raRes, akRes] = await Promise.all([
+    const [p4uRes, vnRes, apRes, raRes, akRes, cjCards] = await Promise.all([
       resolveWithRetry(ATL, arg, srcDeadline, 'p4u'),
       VN
         ? resolveWithRetry(VN, arg, srcDeadline, 'vn')
@@ -926,12 +972,14 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
       AK
         ? resolveWithRetry(AK, arg, srcDeadline, 'ak')
         : Promise.resolve({ streams: [], note: 'ak-off' }),
+      cjP,
     ]);
     const p4uStreams = (p4uRes && Array.isArray(p4uRes.streams) ? p4uRes.streams : []).map(x => Object.assign({ _source: 'p4u' }, x));
     const vnStreams = (vnRes && Array.isArray(vnRes.streams) ? vnRes.streams : []).map(x => Object.assign({ _source: 'vn' }, x));
     const apStreams = (apRes && Array.isArray(apRes.streams) ? apRes.streams : []).map(x => Object.assign({ _source: 'ap' }, x));
     const raStreams = (raRes && Array.isArray(raRes.streams) ? raRes.streams : []).map(x => Object.assign({ _source: 'ra' }, x));
     const akStreams = (akRes && Array.isArray(akRes.streams) ? akRes.streams : []).map(x => Object.assign({ _source: 'ak' }, x));
+    const cjStreams = (Array.isArray(cjCards) ? cjCards : []).map(x => Object.assign({ _source: 'cj', _nxSrc: 'cj', _addon: 'CineJoy' }, x));
     let epTitle = (p4uRes && p4uRes.epTitle) || (apRes && apRes.epTitle) || (raRes && raRes.epTitle) || (akRes && akRes.epTitle) || (meta && meta.epTitle) || '';
     if (!epTitle && meta && meta._epP) {
       const remEp = Math.min(180, Math.max(0, deadline - Date.now() - 80));
@@ -941,12 +989,12 @@ async function streamsFor(type, id, s, e, tmoMs = 0) {
       }
     }
     const r = {
-      streams: [...p4uStreams, ...vnStreams, ...apStreams, ...raStreams, ...akStreams],
+      streams: [...p4uStreams, ...vnStreams, ...apStreams, ...raStreams, ...akStreams, ...cjStreams],
       title: (meta && meta.title) || (p4uRes && p4uRes.title) || (vnRes && vnRes.title) || (apRes && apRes.title) || (raRes && raRes.title) || (akRes && akRes.title) || '',
       year: String((meta && meta.year) || (p4uRes && p4uRes.year) || (vnRes && vnRes.year) || (apRes && apRes.year) || (raRes && raRes.year) || (akRes && akRes.year) || ''),
       originalLanguage: (meta && meta.originalLanguage) || '',
       epTitle,
-      via: 'p4u=' + p4uStreams.length + ',vn=' + vnStreams.length + ',ap=' + apStreams.length + ',ra=' + raStreams.length + ',ak=' + akStreams.length,
+      via: 'p4u=' + p4uStreams.length + ',vn=' + vnStreams.length + ',ap=' + apStreams.length + ',ra=' + raStreams.length + ',ak=' + akStreams.length + ',cj=' + cjStreams.length,
       note: [p4uRes && p4uRes.note, vnRes && vnRes.note, apRes && apRes.note, raRes && raRes.note, akRes && akRes.note].filter(Boolean).join(';'),
       _partial: !!(vnRes && vnRes._partial),
       ms: Date.now() - t0,
@@ -1180,7 +1228,7 @@ async function serveRaDownload(req, res, tok) {
 }
 
 /* ── সার্ভার ────────────────────────────────────────────────────────── */
-const ALL_SOURCES = ['play4u.org', 'vidnest.fun', 'ani.pm', 'reanime.cz', 'anikoto.cz'];
+const ALL_SOURCES = ['play4u.org', 'vidnest.fun', 'ani.pm', 'reanime.cz', 'anikoto.cz', 'cinejoy.pk'];
 const SRC_BANNER = ALL_SOURCES.join(' + ');
 const srv = http.createServer(async (req, res) => {
   try {
@@ -1188,6 +1236,7 @@ const srv = http.createServer(async (req, res) => {
     if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
     DIAG.req++;
     const origin = originOf(req);
+    if (CINEJOY && CINEJOY.handle(req, res, p)) return;
 
     let m = p.match(/^\/t\/([A-Za-z0-9_\-.]+)(\/.*)?$/);
     if (m) return await relay(req, res, m[1], (m[2] || '').replace(/^\//, ''));
@@ -1254,7 +1303,7 @@ const srv = http.createServer(async (req, res) => {
     if (p === '/_whoami') return json(res, 200, { origin: originOf(req), headers: req.headers, publicDefault: DEFAULT_PUBLIC });
     if (p === '/manifest.json') return json(res, 200, {
       id: 'community.play4u.streams', version: VERSION, name: ADDON_NAME,
-      description: 'play4u.org + VidNest (vidnest.fun) + Ani.Pm (ani.pm) + Re:ANIME (reanime.cz) + Anikoto (anikoto.cz) — মাস্টার HLS স্ট্রিম ও নিজস্ব প্রক্সি-পুল + রিলে',
+      description: 'play4u.org + VidNest (vidnest.fun) + Ani.Pm (ani.pm) + Re:ANIME (reanime.cz) + Anikoto (anikoto.cz) + CineJoy (cinejoy.pk) — মাস্টার HLS স্ট্রিম ও নিজস্ব প্রক্সি-পুল + রিলে',
       resources: ['stream'], types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb'],
       catalogs: [], behaviorHints: { configurable: false },
     });
@@ -1271,7 +1320,7 @@ const srv = http.createServer(async (req, res) => {
       const se = id.match(/^(tt\d+|tmdb:?\d+|\d+):(\d+):(\d+)$/i);
       if (se) { id = se[1]; s = Number(se[2]) || 1; e = Number(se[3]) || 1; }
       try {
-        const r = await streamsFor(type, id, type === 'series' ? (s || 1) : 0, type === 'series' ? (e || 1) : 0, tmoMs);
+        const r = await streamsFor(type, id, type === 'series' ? (s || 1) : 0, type === 'series' ? (e || 1) : 0, tmoMs, origin);
         const epLabel = type === 'series' ? ('S' + (s || 1) + 'E' + (e || 1)) : '';
         const meta = { title: r.title || '', year: r.year || '', originalLanguage: r.originalLanguage || '' };
         const cards = (r.streams || []).map(x => toCard(x, meta, origin, epLabel, r.epTitle || '')).filter(Boolean);
@@ -1287,7 +1336,7 @@ const srv = http.createServer(async (req, res) => {
       let id = decodeURIComponent(m[3]), s = 0, e = 0;
       const se = id.match(/^(tt\d+|tmdb:?\d+|\d+):(\d+):(\d+)$/i);
       if (se) { id = se[1]; s = Number(se[2]) || 1; e = Number(se[3]) || 1; }
-      const r = await streamsFor(type, id, type === 'series' ? (s || 1) : 0, type === 'series' ? (e || 1) : 0, tmoMs).catch(() => ({ streams: [] }));
+      const r = await streamsFor(type, id, type === 'series' ? (s || 1) : 0, type === 'series' ? (e || 1) : 0, tmoMs, origin).catch(() => ({ streams: [] }));
       const epLabel = type === 'series' ? ('S' + (s || 1) + 'E' + (e || 1)) : '';
       const meta = { title: r.title || '', year: r.year || '', originalLanguage: r.originalLanguage || '' };
       return json(res, 200, {
@@ -1308,6 +1357,7 @@ const srv = http.createServer(async (req, res) => {
 if (require.main === module) {
   srv.listen(PORT, '0.0.0.0', () => console.log('play4u addon v' + VERSION + ' on ' + PORT + ' (probe=' + (POOL ? POOL.PROBE_HOST : '-') + ')'));
   try { if (POOL) POOL.start(); } catch (e) { console.error('[pool] start-err ' + (e && e.message)); }
+  try { if (CINEJOY) { CINEJOY.bindLifecycle(srv); CINEJOY.start(); } } catch (e) { console.error('[cj] start-err ' + (e && e.message)); }
   /* ★ বুটেই ক্যানারি — রিস্টার্টের পর প্রথম সেকেন্ড থেকেই নোড যাচাই শুরু হয় */
   setTimeout(async () => {
     try {

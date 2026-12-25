@@ -747,6 +747,7 @@ async function extractFromPlayerUrl(playerUrl, server) {
     masterUrl = dec && dec.file;
   }
   if (!masterUrl || typeof masterUrl !== 'string' || !/^https?:\/\//i.test(masterUrl)) return null;
+  if (/tiktokcdn\.com/i.test(masterUrl)) return null;
   if (masterUrl.includes('fetch.nexabloom.top')) {
     masterUrl = masterUrl.replace('fetch.nexabloom.top', 'ncdn.imgnex.top');
   }
@@ -758,11 +759,10 @@ async function extractFromPlayerUrl(playerUrl, server) {
   };
 
   let quality = '1080';
-  const masterTxt = await fetchText(masterUrl, streamHeaders, 1600);
-  if (masterTxt && masterTxt.includes('#EXTM3U')) {
-    const q = parseMasterQuality(masterTxt);
-    if (q) quality = q;
-  }
+  const masterTxt = await fetchText(masterUrl, streamHeaders, 2200);
+  if (!masterTxt || !masterTxt.includes('#EXTM3U')) return null;
+  const q = parseMasterQuality(masterTxt);
+  if (q) quality = q;
 
   const audio = server.type === 'dub' ? 'English' : 'Japanese';
   return {
@@ -782,19 +782,19 @@ async function resolveLanguageServers(servers, deadlineMs) {
   if (!servers.length) return [];
   const rank = (name) => {
     const n = String(name || '').toLowerCase();
-    if (n === 'hd-1') return 0;
-    if (n === 'hd-2') return 1;
-    if (n === 'vidplay') return 2;
-    if (n === 'vidstream-2') return 3;
-    if (n === 'vidstream-1') return 4;
+    if (n === 'vidstream-1') return 0;
+    if (n === 'vidstream-2') return 1;
+    if (n === 'hd-1') return 2;
+    if (n === 'hd-2') return 3;
+    if (n === 'vidplay') return 9;
     return 5;
   };
   const ordered = servers.slice().sort((a, b) => rank(a.serverName) - rank(b.serverName));
 
-  // Primary pass: HD-1 + HD-2 (covers both megap.shiora.top & ncdn.imgnex.top)
-  const primary = ordered.filter((s) => /^hd-[12]$/i.test(s.serverName));
-  const backups = ordered.filter((s) => !/^hd-[12]$/i.test(s.serverName));
-  const initialBatch = primary.length ? primary : ordered.slice(0, 2);
+  // Primary pass: Vidstream-1 + HD-1 + HD-2 in parallel (skipping broken VidPlay tiktokcdn 404)
+  const primary = ordered.filter((s) => /^(?:vidstream-1|hd-[12])$/i.test(s.serverName));
+  const backups = ordered.filter((s) => !/^(?:vidstream-1|hd-[12]|vidplay)$/i.test(s.serverName));
+  const initialBatch = primary.length ? primary : ordered.filter((s) => !/^vidplay$/i.test(s.serverName)).slice(0, 3);
 
   const playerEntries = await Promise.all(initialBatch.map(async (s) => ({
     server: s,
@@ -817,9 +817,9 @@ async function resolveLanguageServers(servers, deadlineMs) {
 
   let results = (await Promise.all(uniqueTasks)).filter(Boolean);
 
-  // Fallback pass: if HD-1 failed (no tcdn stream), try VidPlay -> Vidstream-2 -> Vidstream-1
+  // Fallback pass: if primary yielded nothing, try remaining non-VidPlay backups (e.g. Vidstream-2)
   if (!results.length && backups.length && Date.now() < deadlineMs - 1000) {
-    for (const s of backups.slice(0, 2)) {
+    for (const s of backups.slice(0, 3)) {
       const pUrl = await fetchPlayerUrl(s.linkId);
       if (!pUrl) continue;
       const st = await extractFromPlayerUrl(pUrl, s);
@@ -911,7 +911,7 @@ async function resolve({ id, type, season, episode, meta, deadlineMs: argDeadlin
     streams.push(s);
   }
 
-  const orderServer = { 'HD-1': 0, 'HD-2': 1, VidPlay: 2, 'Vidstream-2': 3, 'Vidstream-1': 4 };
+  const orderServer = { 'Vidstream-1': 0, 'Vidstream-2': 1, 'HD-1': 2, 'HD-2': 3, VidPlay: 9 };
   streams.sort((a, b) => {
     const qd = (Number(b.quality) || 0) - (Number(a.quality) || 0);
     if (qd) return qd;
