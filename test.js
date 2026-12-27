@@ -182,6 +182,18 @@ async function main() {
     assert.strictEqual(m.originalLanguage, 'English');
   });
 
+  await check('RA decodeXorManifest & absolutizeSubPlaylist proxy relay', () => {
+    const RA = require('./ra-source');
+    const pk = Buffer.from('0123456789abcdef0123456789abcdef', 'utf8');
+    const plain = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n#EXTINF:5,\nhttps://vault-96.shivercdn.top/_v7/abc/seg-0.png\n';
+    const xored = Buffer.from(Buffer.from(plain, 'utf8').map((b, i) => b ^ pk[i % pk.length])).toString('base64');
+    const dec = RA.decodeXorManifest(xored, pk);
+    assert.strictEqual(dec, plain);
+    const out = RA.absolutizeSubPlaylist(dec, 'https://fetch11.flixcloud.cc/_v7/abc/video.m3u8', 'https://nexa.example', (o) => Buffer.from(JSON.stringify(o)).toString('base64url'), true);
+    assert.ok(out.includes('https://nexa.example/t/'), 'shivercdn segments must be relayed via /t/');
+    assert.ok(out.includes('key.bin'), 'key.bin URI must be preserved');
+  });
+
   await check('p4u-addon ALL_SOURCES and HTTP manifest/_health', async () => {
     assert.ok(ADDON.ALL_SOURCES.includes('anikoto.cz'));
     assert.ok(ADDON.ALL_SOURCES.includes('cinejoy.pk'));

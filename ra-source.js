@@ -7,6 +7,7 @@
  * and direct MKV streams with exact file sizes and subtitles.
  */
 
+const crypto = require('node:crypto');
 const BASE_URL = (process.env.RA_BASE || 'https://reanime.cz').replace(/\/+$/, '');
 const POOL = (() => { try { return require('./p4u-pool'); } catch (_) { return null; } })();
 const FLIX_BASE = 'https://flixcloud.cc';
@@ -611,41 +612,116 @@ function parseMasterMetadata(manifest) {
   return { hasSub, hasDub, quality };
 }
 
+function sha256Hex(str) {
+  return crypto.createHash('sha256').update(String(str)).digest('hex');
+}
+
+function decodeXorManifest(text, pkBytes) {
+  const s = String(text || '').trim();
+  if (!s || s.startsWith('#EXTM3U')) return s;
+  if (!pkBytes || !pkBytes.length) return '';
+  try {
+    const raw = Buffer.from(s, 'base64');
+    if (!raw.length) return '';
+    const out = Buffer.allocUnsafe(raw.length);
+    const plen = pkBytes.length;
+    for (let i = 0; i < raw.length; i++) out[i] = raw[i] ^ pkBytes[i % plen];
+    const decoded = out.toString('utf8');
+    return decoded.startsWith('#EXTM3U') ? decoded : '';
+  } catch {
+    return '';
+  }
+}
+
+async function decryptFlixcloudEmbedLocal(embedUrl) {
+  const page = await reqText(embedUrl, { Referer: `${BASE_URL}/` }, 3200);
+  const rawData = page ? (/type:\s*"data",\s*data:\s*(\{[\s\S]*?\})\s*,\s*uses:/.exec(page) || [])[1] : null;
+  if (!rawData) return null;
+
+  const data = parseJsObjectLiteral(rawData);
+  const t = data && data.obfuscated_crypto_data;
+  const seed = data && data.obfuscation_seed;
+  const wB64 = data && data.w_payload;
+  const subtitles = Array.isArray(data && data.subtitles) ? data.subtitles : [];
+  if (!t || !seed || !wB64) return null;
+
+  let h1 = seed;
+  for (let i = 0; i < 3; i++) h1 = sha256Hex(h1 + i);
+  let h2 = h1;
+  for (let i = 0; i < 3; i++) h2 = sha256Hex(h2 + i);
+
+  const cd = t[`cd_${h1.slice(24, 32)}`];
+  const ad = cd && cd[`ad_${h1.slice(32, 40)}`];
+  const obj = Array.isArray(ad) && ad[0] ? ad[0][`od_${h1.slice(40, 48)}`] : null;
+  const frag1B64 = obj && obj[`kf_${h1.slice(8, 16)}`];
+  const ivB64 = obj && obj[`ivf_${h1.slice(16, 24)}`];
+  const frag2B64 = data[`${h2.slice(0, 16)}_${h2.slice(16, 24)}`];
+  const token = data[`${h1.slice(48, 64)}_${h1.slice(56, 64)}`];
+  if (!frag1B64 || !ivB64 || !frag2B64 || !token) return null;
+
+  const streamResponse = await reqJson(`${FLIX_BASE}/api/m3u8/${token}`, { Referer: embedUrl }, 3000);
+  if (!streamResponse) return null;
+
+  const vidB64 = streamResponse[sha256Hex(token + 'vid').slice(0, 10)];
+  const frag3B64 = streamResponse[sha256Hex(token + 'key').slice(0, 10)];
+  if (!vidB64 || !frag3B64) return null;
+
+  const frag1 = Buffer.from(frag1B64, 'base64');
+  const frag2 = Buffer.from(frag2B64, 'base64');
+  const frag3 = Buffer.from(frag3B64, 'base64');
+  const iv = Buffer.from(ivB64, 'base64');
+  const encVid = Buffer.from(vidB64, 'base64');
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(wB64, 'base64'), {});
+  const mem = instance.exports.memory;
+  if (mem.buffer.byteLength === 0) mem.grow(1);
+  const M = new Uint8Array(mem.buffer);
+  const S = frag1.length;
+  const off1 = 1000;
+  const off2 = off1 + S;
+  const off3 = off2 + S;
+  const outOff = off3 + S;
+  M.set(frag1, off1);
+  M.set(frag2, off2);
+  M.set(frag3, off3);
+  instance.exports._s(parseInt(seed.slice(0, 8), 16));
+  instance.exports._r(off1, off2, off3, outOff, S);
+  const keySeed = Buffer.from(M.subarray(outOff, outOff + S));
+
+  const W = Buffer.from(crypto.pbkdf2Sync(keySeed, Buffer.from(seed, 'utf8'), 1000, 32, 'sha256'));
+  for (let b = 0; b < 32; b++) W[b] ^= seed.charCodeAt(b % seed.length);
+  const aesKey = crypto.createHash('sha256').update(W).digest();
+  const decipher = crypto.createDecipheriv('aes-256-cbc', aesKey, iv);
+  const m3uUrl = Buffer.concat([decipher.update(encVid), decipher.final()]).toString('utf8').trim();
+  if (!/^https?:\/\//i.test(m3uUrl)) return null;
+
+  const pkOff = typeof instance.exports._c === 'function' ? instance.exports._c() : 0;
+  const pkBytes = pkOff ? Buffer.from(mem.buffer.slice(pkOff, pkOff + 32)) : null;
+  return { m3uUrl, pkBytes, subtitles };
+}
+
 async function resolveEmbedHls(embedUrl, serverName) {
   try {
-    const page = await reqText(embedUrl, { Referer: `${BASE_URL}/` }, 2600);
-    const rawData = page ? (/type:\s*"data",\s*data:\s*(\{[\s\S]*?\})\s*,\s*uses:/.exec(page) || [])[1] : null;
-    if (!rawData) return [];
+    const dec = await decryptFlixcloudEmbedLocal(embedUrl);
+    if (!dec || !dec.m3uUrl) return [];
 
-    const { subtitles, ...payload } = parseJsObjectLiteral(rawData);
-    const tokenResult = await callEncDec('/dec-flixcloud?type=token', { data: payload }, 3600);
-    if (!tokenResult || !tokenResult.token) return [];
-
-    const streamResponse = await reqJson(`${FLIX_BASE}/api/m3u8/${tokenResult.token}`, { Referer: `${BASE_URL}/` }, 2600);
-    if (!streamResponse) return [];
-
-    const streamResult = await callEncDec('/dec-flixcloud?type=stream', {
-      data: { context: tokenResult.context, stream_response: streamResponse },
-    }, 3600);
-    if (!streamResult || !streamResult.stream || !streamResult.context) return [];
-
-    const manifestUrl =
-      `${ENC_DEC_API}/parse-flixcloud?url=${encodeURIComponent(streamResult.stream)}` +
-      `&w_payload=${encodeURIComponent(streamResult.context.w_payload)}`;
-
-    const manifest = await reqText(manifestUrl, { Referer: `${FLIX_BASE}/` }, 2800);
+    const rawMaster = await reqText(dec.m3uUrl, { Referer: `${FLIX_BASE}/` }, 3200);
+    const manifest = decodeXorManifest(rawMaster, dec.pkBytes);
     if (!manifest || !manifest.includes('#EXTM3U')) return [];
 
-    // Guard against dead fernbucket.cc / lostdreamland.cc 404 HLS segments
+    // Guard against dead fernbucket.cc / lostdreamland.cc 404 HLS segments; allow CF-403 vault/shiver/frost/glint CDNs via proxy relay
+    let needsProxy = false;
     const firstChild = manifest.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
     if (firstChild) {
-      const childAbs = toAbsUrl(firstChild, manifestUrl);
+      const childAbs = toAbsUrl(firstChild, dec.m3uUrl);
       if (childAbs) {
-        const childTxt = await reqText(childAbs, { Referer: `${FLIX_BASE}/` }, 2200).catch(() => null);
+        const rawChild = await reqText(childAbs, { Referer: `${FLIX_BASE}/` }, 2600).catch(() => null);
+        const childTxt = decodeXorManifest(rawChild, dec.pkBytes);
         const firstSeg = childTxt && childTxt.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
         if (firstSeg) {
           const segAbs = toAbsUrl(firstSeg, childAbs);
           if (segAbs) {
+            if (/shivercdn|frostcdn|glintcdn|vault-\d+\./i.test(segAbs)) needsProxy = true;
             try {
               const sr = await fetch(segAbs, {
                 method: 'GET',
@@ -655,19 +731,25 @@ async function resolveEmbedHls(embedUrl, serverName) {
               });
               if (sr.body && sr.body.cancel) sr.body.cancel().catch(() => {});
               if (sr.status === 404 || sr.status === 410 || sr.status >= 500) return [];
-            } catch {}
+              if (sr.status === 403) needsProxy = true;
+            } catch {
+              needsProxy = true;
+            }
           }
         }
       }
     }
 
     const meta = parseMasterMetadata(manifest);
-    const subs = toSubtitleTracks(Array.isArray(subtitles) ? subtitles : []);
+    const subs = toSubtitleTracks(dec.subtitles);
+    const pkB64 = dec.pkBytes ? dec.pkBytes.toString('base64') : '';
     const out = [];
     if (meta.hasSub) {
       out.push({
-        url: manifestUrl,
+        url: dec.m3uUrl,
         rawManifest: manifest,
+        pkB64,
+        needsProxy,
         langFilter: 'sub',
         quality: meta.quality,
         audio: 'Japanese',
@@ -680,8 +762,10 @@ async function resolveEmbedHls(embedUrl, serverName) {
     }
     if (meta.hasDub) {
       out.push({
-        url: manifestUrl,
+        url: dec.m3uUrl,
         rawManifest: manifest,
+        pkB64,
+        needsProxy,
         langFilter: 'dub',
         quality: meta.quality,
         audio: 'English',
@@ -752,16 +836,23 @@ function toAbsUrl(ref, base) {
   try { return new URL(ref, base).href; } catch { return null; }
 }
 
-function absolutizeSubPlaylist(playlistText, sourcePlaylistUrl) {
+function absolutizeSubPlaylist(playlistText, sourcePlaylistUrl, origin = '', encodeTokenFn = null, proxySegs = false) {
   const targetMatch = /[?&]url=([^&]+)/.exec(sourcePlaylistUrl);
   const base = targetMatch ? decodeURIComponent(targetMatch[1]) : sourcePlaylistUrl;
+  const wrapUrl = (abs, isKey = false) => {
+    if (!abs) return abs;
+    if (origin && encodeTokenFn && !isKey && (proxySegs || /shivercdn|frostcdn|glintcdn|vault-\d+\./i.test(abs))) {
+      return `${origin}/t/${encodeTokenFn({ u: abs, r: `${FLIX_BASE}/`, a: USER_AGENT })}`;
+    }
+    return abs;
+  };
   const lines = String(playlistText || '').split('\n').map((l) => l.trim()).filter(Boolean);
   const out = lines.map((line) => {
-    if (!line.startsWith('#')) return toAbsUrl(line, base) || line;
+    if (!line.startsWith('#')) return wrapUrl(toAbsUrl(line, base), false) || line;
     if (line.startsWith('#EXT-X-KEY') || line.startsWith('#EXT-X-MAP')) {
       return line.replace(/URI="([^"]+)"/i, (m, uri) => {
         const abs = toAbsUrl(uri, base);
-        return abs ? `URI="${abs}"` : m;
+        return abs ? `URI="${wrapUrl(abs, line.startsWith('#EXT-X-KEY'))}"` : m;
       });
     }
     return line;
@@ -769,7 +860,7 @@ function absolutizeSubPlaylist(playlistText, sourcePlaylistUrl) {
   return out.join('\n') + '\n';
 }
 
-function buildMasterForOrigin(manifest, manifestUrl, langFilter, origin, encodeTokenFn) {
+function buildMasterForOrigin(manifest, manifestUrl, langFilter, origin, encodeTokenFn, pkB64 = '', proxySegs = false) {
   const lines = String(manifest || '').split('\n').map((l) => l.trim()).filter(Boolean);
   const out = [];
   for (const line of lines) {
@@ -781,7 +872,7 @@ function buildMasterForOrigin(manifest, manifestUrl, langFilter, origin, encodeT
       if (uriM) {
         const abs = toAbsUrl(uriM[1], manifestUrl);
         if (abs) {
-          const proxyUrl = `${origin}/ra/p/${encodeTokenFn({ u: abs })}.m3u8`;
+          const proxyUrl = `${origin}/ra/p/${encodeTokenFn({ u: abs, pk: pkB64 || '', px: proxySegs ? 1 : 0 })}.m3u8`;
           let updated = line.replace(/URI="([^"]+)"/, `URI="${proxyUrl}"`);
           updated = updated.replace(/DEFAULT=(?:YES|NO)/i, 'DEFAULT=YES');
           out.push(updated);
@@ -791,7 +882,7 @@ function buildMasterForOrigin(manifest, manifestUrl, langFilter, origin, encodeT
       out.push(line);
     } else if (!line.startsWith('#')) {
       const abs = toAbsUrl(line, manifestUrl);
-      out.push(abs ? `${origin}/ra/p/${encodeTokenFn({ u: abs })}.m3u8` : line);
+      out.push(abs ? `${origin}/ra/p/${encodeTokenFn({ u: abs, pk: pkB64 || '', px: proxySegs ? 1 : 0 })}.m3u8` : line);
     } else {
       out.push(line);
     }
@@ -888,7 +979,7 @@ async function resolve({ id, type, season, episode, meta } = {}) {
   streams.sort((a, b) => {
     const qd = (Number(b.quality) || 0) - (Number(a.quality) || 0);
     if (qd) return qd;
-    const rank = (s) => (s.server === 'HD-2' ? 0 : s.server === 'MKV' ? 1 : s.server === 'HD-1' ? 2 : 3);
+    const rank = (s) => (s.server === 'H-SUB' ? 0 : s.server === 'HD-2' ? 1 : s.server === 'MKV' ? 2 : s.server === 'HD-1' ? 3 : 4);
     return rank(a) - rank(b);
   });
 
@@ -908,6 +999,8 @@ module.exports = {
   reqText,
   absolutizeSubPlaylist,
   buildMasterForOrigin,
+  decodeXorManifest,
+  decryptFlixcloudEmbedLocal,
   USER_AGENT,
   BASE_URL,
   FLIX_HEADERS,

@@ -155,11 +155,23 @@ async function fetchJson(url, referer = `${BASE_URL}/`, timeoutMs = 3500) {
       redirect: 'follow',
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!r.ok) return null;
-    return await r.json();
-  } catch {
-    return null;
+    if (r.ok) return await r.json();
+  } catch {}
+  if (POOL && POOL.okNodes && POOL.okNodes().length) {
+    try {
+      const pr = await POOL.pfetch(url, {
+        ms: Math.max(2200, timeoutMs),
+        ua: USER_AGENT,
+        headers: { Accept: 'application/json', Referer: referer },
+        noDirect: true,
+        hedges: 3,
+      });
+      if (pr && pr.status >= 200 && pr.status < 300 && pr.body) {
+        return JSON.parse(pr.body.toString('utf8'));
+      }
+    } catch {}
   }
+  return null;
 }
 
 async function curlJson(url, headers = {}, timeoutMs = 4200) {
@@ -524,16 +536,15 @@ async function resolveSettlarVariant(selection, ep, channel, audioLabel, serverL
   if (!tokM) return null;
 
   const embUrl = `${SETTLAR_BASE}/api/embed/session?t=${tokM[1]}`;
-  const curlAttempt = curlJson(embUrl, { Referer: `${SETTLAR_BASE}/embed/v1` }, 2000)
+  const curlAttempt = curlJson(embUrl, { Referer: `${SETTLAR_BASE}/embed/v1` }, 2200)
     .then((v) => (v && v.source ? v : Promise.reject(new Error('curl-no-source'))));
-  const poolAttempt = (POOL && POOL.praise)
-    ? POOL.praise(embUrl, {
-        ms: 2400,
+  const poolAttempt = (POOL && POOL.pfetch)
+    ? POOL.pfetch(embUrl, {
+        ms: 2800,
         ua: USER_AGENT,
         headers: { Referer: `${SETTLAR_BASE}/embed/v1`, Accept: 'application/json' },
         noDirect: true,
-        hedge: 250,
-        verifiedOnly: true,
+        hedges: 3,
       }).then((pr) => {
         if (pr && pr.status === 200 && pr.body) {
           const parsed = JSON.parse(pr.body.toString('utf8'));
@@ -552,7 +563,19 @@ async function resolveSettlarVariant(selection, ep, channel, audioLabel, serverL
   if (!embed || typeof embed.source !== 'string' || !/^https?:/i.test(embed.source)) return null;
 
   let quality = '1080';
-  const masterTxt = await curlText(embed.source, { Referer: `${SETTLAR_BASE}/` }, 1200);
+  let masterTxt = await curlText(embed.source, { Referer: `${SETTLAR_BASE}/` }, 1400);
+  if ((!masterTxt || !masterTxt.includes('#EXTM3U')) && POOL && POOL.pfetch) {
+    try {
+      const mp = await POOL.pfetch(embed.source, {
+        ms: 2000,
+        ua: USER_AGENT,
+        headers: { Referer: `${SETTLAR_BASE}/` },
+        noDirect: true,
+        hedges: 2,
+      });
+      if (mp && mp.status === 200 && mp.body) masterTxt = mp.body.toString('utf8');
+    } catch {}
+  }
   if (masterTxt && masterTxt.includes('#EXTM3U')) {
     const q = parseMasterQuality(masterTxt);
     if (q) quality = q;

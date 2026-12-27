@@ -269,7 +269,7 @@ function raCard(s, meta, origin, epLabel, epTitle) {
   let playUrl = String(s.url);
   if (s.type === 'hls' && s.rawManifest) {
     const key = cacheRaMaster(s.url, s.rawManifest);
-    playUrl = origin + '/ra/m/' + encTok({ k: key, u: s.url, l: s.langFilter || 'sub' }) + '.m3u8';
+    playUrl = origin + '/ra/m/' + encTok({ k: key, u: s.url, l: s.langFilter || 'sub', pk: s.pkB64 || '', px: s.needsProxy ? 1 : 0 }) + '.m3u8';
   } else if (s.type === 'mkv' && /flixcloud\.cc\/download\//i.test(playUrl)) {
     playUrl = origin + '/ra/d/' + encTok({ u: playUrl, h: hdr }) + '.mkv';
   }
@@ -285,9 +285,9 @@ function raCard(s, meta, origin, epLabel, epTitle) {
     url: playUrl,
     headers: hdr,
     behaviorHints: {
-      notWebReady: true,
+      notWebReady: s.type === 'mkv',
       isBingeable: true,
-      ...(s.type === 'mkv' ? { filename: 'episode.mkv' } : {}),
+      ...(s.type === 'mkv' ? { filename: 'episode.mkv' } : { filename: 'reanime.m3u8' }),
       proxyHeaders: { request: hdr },
     },
     bingeGroup: 'ra|' + q + '|' + lang.toLowerCase() + '|' + srv.toLowerCase(),
