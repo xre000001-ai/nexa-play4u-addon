@@ -274,24 +274,84 @@ async function resolveMeta(type, rawId) {
       }
 
       if (!tmdbId && imdbId) {
-        const [find, cine] = await Promise.all([
-          getJson(`${TMDB_API}/find/${encodeURIComponent(imdbId)}?api_key=${TMDB_KEY}&external_source=imdb_id`, 2200).catch(() => null),
-          getCinemetaJson(parsed.isSeries ? 'series' : 'movie', imdbId, 2000),
-        ]);
+        const mt = parsed.isSeries ? 'tv' : 'movie';
+        const findP = getJson(`${TMDB_API}/find/${encodeURIComponent(imdbId)}?api_key=${TMDB_KEY}&external_source=imdb_id`, 2200).catch(() => null);
+        const cineP = getCinemetaJson(parsed.isSeries ? 'series' : 'movie', imdbId, 2000).catch(() => null);
+
+        // Fast race: as soon as TMDB /find arrives (+ up to 120ms for Cinemeta epTitle/seasons), build full base immediately!
+        const [find, cine] = await new Promise((resolve) => {
+          let settled = false, fDone = false, cDone = false, fVal = null, cVal = null, grace = null;
+          const fin = () => { if (settled) return; settled = true; if (grace) clearTimeout(grace); resolve([fVal, cVal]); };
+          findP.then((v) => {
+            fDone = true; fVal = v;
+            if (cDone) return fin();
+            const list = v ? (parsed.isSeries ? v.tv_results : v.movie_results) : null;
+            const hit = (list && list[0]) || (v && v.movie_results && v.movie_results[0]) || (v && v.tv_results && v.tv_results[0]);
+            if (hit && hit.id) { if (!grace) grace = setTimeout(fin, 120); }
+          });
+          cineP.then((v) => {
+            cDone = true; cVal = v;
+            if (fDone) return fin();
+            if (v && v.meta && v.meta.name && !grace) grace = setTimeout(fin, 450);
+          });
+        });
+
         cineEarly = cine;
+        let findHit = null;
         if (find) {
           const list = parsed.isSeries ? find.tv_results : find.movie_results;
           const hit = (list && list[0]) || (find.movie_results && find.movie_results[0]) || (find.tv_results && find.tv_results[0]);
-          if (hit && hit.id) tmdbId = String(hit.id);
+          if (hit && hit.id) { tmdbId = String(hit.id); findHit = hit; }
         }
-        // Fallback: Cinemeta title -> TMDB search (for unlinked IMDb anime like Dragon Ball Z)
-        if (!tmdbId && cine && cine.meta && cine.meta.name) {
+
+        if (findHit) {
+          const cineMeta = cineEarly && cineEarly.meta ? cineEarly.meta : null;
+          const title = cleanTitle(findHit.title || findHit.name || '');
+          const originalTitle = cleanTitle(findHit.original_title || findHit.original_name || title);
+          const date = findHit.release_date || findHit.first_air_date || '';
+          const primary = [];
+          for (const n of [title, originalTitle, cineMeta && cleanTitle(cineMeta.name)]) {
+            if (n && !primary.includes(n)) primary.push(n);
+          }
+          base = {
+            tmdbId,
+            imdbId,
+            title,
+            originalTitle,
+            originalLanguage: langNameFromIso(findHit.original_language),
+            primaryTitles: primary,
+            names: [...primary],
+            year: parseInt(date.slice(0, 4), 10) || parseInt(String((cineMeta && (cineMeta.releaseInfo || cineMeta.year)) || '').slice(0, 4), 10) || null,
+            runtime: parsed.isSeries ? (parseInt(cineMeta && cineMeta.runtime, 10) || 24) : (parseInt(cineMeta && cineMeta.runtime, 10) || null),
+            isAnimation: detectIsAnimation(findHit, cineMeta),
+            seasons: parsed.isSeries && cineMeta && Array.isArray(cineMeta.videos) ? seasonsFromCinemeta(cineMeta.videos) : [],
+            cineVideos: parsed.isSeries && cineMeta && Array.isArray(cineMeta.videos)
+              ? cineMeta.videos.filter((v) => v && (Number(v.season) || 0) >= 1)
+                  .sort((a, b) => (Number(a.season) - Number(b.season)) || ((Number(a.episode) || Number(a.number) || 0) - (Number(b.episode) || Number(b.number) || 0)))
+              : [],
+          };
+          // Background enrichment for alternative_titles & full seasons without blocking stream startup
+          const enrichPath = parsed.isSeries
+            ? `/tv/${tmdbId}?api_key=${TMDB_KEY}&append_to_response=external_ids,alternative_titles`
+            : `/movie/${tmdbId}?api_key=${TMDB_KEY}&append_to_response=external_ids,alternative_titles`;
+          getJson(`${TMDB_API}${enrichPath}`, 2000).then((td) => {
+            if (!td || (!td.title && !td.name)) return;
+            const alts = (td.alternative_titles && (td.alternative_titles.results || td.alternative_titles.titles)) || [];
+            const altTitles = alts.map((e) => e && cleanTitle(e.title)).filter(Boolean).slice(0, 6);
+            base.names = [...new Set([...base.primaryTitles, ...altTitles])];
+            if (parsed.isSeries) {
+              const sList = seasonsFromTmdb(td);
+              if (sList.length) base.seasons = sList;
+            }
+            if (td.runtime) base.runtime = td.runtime;
+          }).catch(() => {});
+        } else if (!tmdbId && cine && cine.meta && cine.meta.name) {
+          // Fallback: Cinemeta title -> TMDB search (for unlinked IMDb anime like Dragon Ball Z)
           const cineMeta = cine.meta;
           const isAnimCine = !Array.isArray(cineMeta.genres) || !cineMeta.genres.length
             || cineMeta.genres.some((g) => /anim/i.test(String(g)));
           if (isAnimCine) {
-            const mt = parsed.isSeries ? 'tv' : 'movie';
-            const srch = await getJson(`${TMDB_API}/search/${mt}?api_key=${TMDB_KEY}&query=${encodeURIComponent(cineMeta.name)}`, 2200).catch(() => null);
+            const srch = await getJson(`${TMDB_API}/search/${mt}?api_key=${TMDB_KEY}&query=${encodeURIComponent(cineMeta.name)}`, 1800).catch(() => null);
             const results = (srch && Array.isArray(srch.results)) ? srch.results : [];
             const want = cleanTitle(cineMeta.name).toLowerCase().replace(/[^a-z0-9]+/g, '');
             const picked = results.find((x) => Array.isArray(x.genre_ids) && x.genre_ids.includes(16) && String(x.name || x.title || '').toLowerCase().replace(/[^a-z0-9]+/g, '') === want)
@@ -303,19 +363,19 @@ async function resolveMeta(type, rawId) {
       }
 
       let tmdbData = null;
-      if (tmdbId) {
+      if (!base && tmdbId) {
         const path = parsed.isSeries
           ? `/tv/${tmdbId}?api_key=${TMDB_KEY}&append_to_response=external_ids,alternative_titles`
           : `/movie/${tmdbId}?api_key=${TMDB_KEY}&append_to_response=external_ids,alternative_titles`;
         tmdbData = await getJson(`${TMDB_API}${path}`, 1500).catch(() => null);
       }
 
-      if (!cineEarly && imdbId) {
-        cineEarly = await getCinemetaJson(parsed.isSeries ? 'series' : 'movie', imdbId, 1800).catch(() => null);
+      if (!base && !cineEarly && imdbId) {
+        cineEarly = await getCinemetaJson(parsed.isSeries ? 'series' : 'movie', imdbId, 1500).catch(() => null);
       }
       const cineMeta = cineEarly && cineEarly.meta ? cineEarly.meta : null;
 
-      if (tmdbData && (tmdbData.title || tmdbData.name)) {
+      if (!base && tmdbData && (tmdbData.title || tmdbData.name)) {
         const title = cleanTitle(tmdbData.title || tmdbData.name || '');
         const originalTitle = cleanTitle(tmdbData.original_title || tmdbData.original_name || title);
         const date = tmdbData.release_date || tmdbData.first_air_date || '';
@@ -345,7 +405,7 @@ async function resolveMeta(type, rawId) {
                 .sort((a, b) => (Number(a.season) - Number(b.season)) || ((Number(a.episode) || Number(a.number) || 0) - (Number(b.episode) || Number(b.number) || 0)))
             : [],
         };
-      } else if (cineMeta && cineMeta.name) {
+      } else if (!base && cineMeta && cineMeta.name) {
         const title = cleanTitle(cineMeta.name);
         const yr = parseInt(String(cineMeta.releaseInfo || cineMeta.year || '').slice(0, 4), 10) || null;
         base = {

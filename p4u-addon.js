@@ -911,7 +911,9 @@ async function resolveWithRetry(mod, arg, deadline, tag) {
     );
   };
   let res = await runOnce();
-  const hasErr = res && (res._err || (/err|timeout|http_5|failed|empty/i.test(String(res.note || '')) && (!res.streams || !res.streams.length)));
+  const noteStr = String((res && res.note) || '');
+  const cleanEmpty = /^(?:not-anime|no-match|no-search|no-servers|no-ep|no-embeds)$/i.test(noteStr.trim());
+  const hasErr = res && !cleanEmpty && (res._err || (/err|timeout|http_5|failed|empty/i.test(noteStr) && (!res.streams || !res.streams.length)));
   if (hasErr && deadline - Date.now() >= 2500) {
     res = await runOnce();
   }
@@ -919,7 +921,7 @@ async function resolveWithRetry(mod, arg, deadline, tag) {
 }
 
 async function streamsFor(type, id, s, e, tmoMs = 0, reqOrigin = DEFAULT_PUBLIC) {
-  const effectiveTmo = Math.min(9600, tmoMs >= 2000 ? tmoMs : 9500);
+  const effectiveTmo = Math.min(7200, tmoMs >= 2000 ? tmoMs : 6400);
   const cjOrigin = String(reqOrigin || DEFAULT_PUBLIC).replace(/\/+$/, '');
   const key = type + ':' + id + ':' + (s || 0) + ':' + (e || 0) + ':' + effectiveTmo + ':' + cjOrigin;
   const hit = CACHE.get(key);
@@ -937,7 +939,7 @@ async function streamsFor(type, id, s, e, tmoMs = 0, reqOrigin = DEFAULT_PUBLIC)
     const deadline = t0 + effectiveTmo;
     const reqType = type === 'series' ? 'tv' : 'movie';
     const metaRawId = reqType === 'tv' ? `${id}:${s || 1}:${e || 1}` : id;
-    const metaBudget = Math.min(2000, Math.max(1100, effectiveTmo - 4500));
+    const metaBudget = Math.min(2000, Math.max(1200, effectiveTmo - 4200));
     const cjP = (CINEJOY && CINEJOY.started)
       ? withLimit(
           CINEJOY.streams({
